@@ -1,12 +1,36 @@
-node_modules/
-
+# Secrets — never commit these.
 .env
 **/.env
 
+# Python
 venv/
 .venv/
-
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+*.egg-info/
+dist/
+build/
 
+# Local data (SQLite settings fallback, presets, voice stats)
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Logs
 bot.log
+*.log
+
+# Node (this is a Python repo — no Node files should exist)
+node_modules/
+package-lock.json
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
