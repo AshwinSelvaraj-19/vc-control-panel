@@ -1,9 +1,17 @@
-"""Manages creation, validation, and deletion of temporary voice channels."""
+"""Manages creation, validation, and deletion of temporary voice channels.
+
+v3 optimisation: :func:`create_temp_channel` builds the full permission
+overwrite dict once (pure :func:`build_temp_channel_overwrites`) and makes
+exactly ONE ``create_voice_channel`` call — no sequential channel edits
+after creation. Multi-lobby aware: the caller passes the resolved lobby
+(category + optional preset) instead of the single global category.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 import discord
 
@@ -15,17 +23,24 @@ from bot.constants import (
     TEMP_CHANNEL_PREFIX,
 )
 from bot.cooldowns import CooldownStore, check_creation_allowed
-from bot.settings_store import all_settings, get_settings
+from bot.presets import apply_pattern
+from bot.settings_store import all_settings, get_db_path, get_settings
 from bot.utils.logging_utils import log_action
 from bot.utils.ownership import (
     clear_delete_task,
     count_channels_for_user,
-    get_channel_for_user,
     register_channel,
+    set_delete_at,
     set_delete_task,
     unregister_channel,
 )
 from bot.utils.permanent_voice import get_permanent_channel_id
+from bot.vc_data import (
+    delete_channel_meta,
+    get_channel_delete_delay,
+    get_preset,
+    list_lobbies,
+)
 from bot.vc_logging import build_vc_event_embed, send_vc_log
 from bot.vc_names import build_channel_name
 
@@ -76,35 +91,42 @@ def _check_permissions(guild: discord.Guild) -> list[str]:
     return missing
 
 
-def validate_config(guild: discord.Guild) -> tuple[bool, str]:
+def validate_config(
+    guild: discord.Guild,
+    *,
+    category_id: int | None = None,
+) -> tuple[bool, str]:
     """Validate that the guild is ready for temp channel creation.
 
     Returns ``(ok, message)``. When ``ok`` is False, ``message`` describes the
-    exact problem.
+    exact problem. ``category_id`` overrides the configured category (used
+    by multi-lobby creation, where each lobby has its own category). A
+    lobby counts as configured when either the legacy ``lobby_id`` is set
+    or at least one multi-lobby row exists (v3).
     """
     settings = get_settings(guild.id)
 
     lobby_id = settings.get("lobby_id")
-    if not lobby_id:
+    if lobby_id:
+        lobby = guild.get_channel(lobby_id)
+        if lobby is None:
+            msg = f"Lobby channel {lobby_id} not found."
+            log_action("CONFIG_ERROR", guild=guild, detail=msg)
+            return False, msg
+    elif not list_lobbies(get_db_path(), guild.id):
         msg = "Lobby channel is not configured."
         log_action("CONFIG_ERROR", guild=guild, detail=msg)
         return False, msg
 
-    lobby = guild.get_channel(lobby_id)
-    if lobby is None:
-        msg = f"Lobby channel {lobby_id} not found."
-        log_action("CONFIG_ERROR", guild=guild, detail=msg)
-        return False, msg
-
-    category_id = settings.get("category_id")
-    if not category_id:
+    effective_category_id = category_id or settings.get("category_id")
+    if not effective_category_id:
         msg = "Category is not configured."
         log_action("CONFIG_ERROR", guild=guild, detail=msg)
         return False, msg
 
-    category = guild.get_channel(category_id)
+    category = guild.get_channel(effective_category_id)
     if not isinstance(category, discord.CategoryChannel):
-        msg = f"Category {category_id} not found or is not a category."
+        msg = f"Category {effective_category_id} not found or is not a category."
         log_action("CONFIG_ERROR", guild=guild, detail=msg)
         return False, msg
 
@@ -116,6 +138,28 @@ def validate_config(guild: discord.Guild) -> tuple[bool, str]:
         return False, msg
 
     return True, ""
+
+
+def build_temp_channel_overwrites(
+    guild: discord.Guild,
+    member: discord.Member,
+) -> dict[discord.abc.Snowflake, discord.PermissionOverwrite]:
+    """Build the complete overwrite dict for a new temp channel (v3).
+
+    Computed once, passed to the single ``create_voice_channel`` call —
+    no follow-up permission edits. ``@everyone`` can see the channel
+    (lock/hide change this later); the owner gets full control.
+    """
+    return {
+        guild.default_role: discord.PermissionOverwrite(view_channel=True),
+        member: discord.PermissionOverwrite(
+            view_channel=True,
+            manage_channels=True,
+            move_members=True,
+            mute_members=True,
+            deafen_members=True,
+        ),
+    }
 
 
 # ------------------------------------------------------------------ #
@@ -133,16 +177,27 @@ async def create_temp_channel(
     member: discord.Member,
     *,
     name: str | None = None,
+    category: discord.CategoryChannel | None = None,
+    preset_name: str | None = None,
 ) -> discord.VoiceChannel | None:
-    """Create a temp voice channel under the configured category and move the member.
+    """Create a temp voice channel and move the member into it.
 
     ``name`` overrides the default ``🎤 <display name>`` channel name
     (used by ``/create vc``); it is sanitised and prefixed the same way.
+    ``category`` / ``preset_name`` come from the resolved lobby (v3
+    multi-lobby); when omitted, the guild's configured category and
+    defaults are used.
 
+    v3: exactly ONE ``create_voice_channel`` call with the full overwrite
+    dict computed up front — no sequential channel edits afterwards.
     Returns the created channel, or None if validation fails, the
     anti-spam guard blocks creation, or creation errors.
     """
-    ok, msg = validate_config(guild)
+    settings = get_settings(guild.id)
+    effective_category_id = (
+        category.id if category is not None else settings.get("category_id")
+    )
+    ok, msg = validate_config(guild, category_id=effective_category_id)
     if not ok:
         return None
 
@@ -156,10 +211,10 @@ async def create_temp_channel(
         )
         return None
 
-    settings = get_settings(guild.id)
-    category = guild.get_channel(settings["category_id"])
-    assert isinstance(category, discord.CategoryChannel)  # validated above
+    category_channel = guild.get_channel(effective_category_id)
+    assert isinstance(category_channel, discord.CategoryChannel)  # validated above
 
+    # Preset (from the lobby, or explicit) overrides limit/bitrate/name.
     user_limit = settings.get("user_limit") or DEFAULT_LIMIT
     bitrate = settings.get("bitrate") or DEFAULT_BITRATE
     channel_name = (
@@ -167,22 +222,23 @@ async def create_temp_channel(
         if name
         else _channel_name(member)
     )
+    if preset_name:
+        preset = get_preset(get_db_path(), guild.id, preset_name)
+        if preset is not None:
+            user_limit = int(preset["user_limit"])
+            bitrate = int(preset["bitrate"])
+            channel_name = build_channel_name(
+                apply_pattern(str(preset["pattern"]), member.display_name),
+                is_temp_channel=True,
+            )
 
-    overwrites = {
-        guild.default_role: discord.PermissionOverwrite(view_channel=True),
-        member: discord.PermissionOverwrite(
-            view_channel=True,
-            manage_channels=True,
-            move_members=True,
-            mute_members=True,
-            deafen_members=True,
-        ),
-    }
+    # One create call, all overwrites computed once (v3).
+    overwrites = build_temp_channel_overwrites(guild, member)
 
     try:
         channel = await guild.create_voice_channel(
             name=channel_name,
-            category=category,
+            category=category_channel,
             user_limit=user_limit,
             bitrate=bitrate,
             overwrites=overwrites,
@@ -195,7 +251,7 @@ async def create_temp_channel(
         log_action("CONFIG_ERROR", guild=guild, user=member, detail=f"create failed: {exc}")
         return None
 
-    register_channel(channel.id, member.id, guild.id)
+    register_channel(channel.id, member.id, guild.id, preset_name=preset_name)
     creation_guard.mark_created(member.id)
     log_action("VC_CREATED", guild=guild, user=member, channel=channel)
     await send_vc_log(
@@ -293,6 +349,20 @@ async def _delete_channel(channel: discord.VoiceChannel) -> None:
         log_action("CONFIG_ERROR", guild=channel.guild, channel=channel, detail=f"delete failed: {exc}")
     finally:
         unregister_channel(channel.id)
+        # Drop per-channel metadata (welcome text, delay override) — v3.
+        try:
+            delete_channel_meta(get_db_path(), channel.id)
+        except Exception:
+            pass
+
+
+def _delete_delay_for(channel: discord.VoiceChannel) -> int:
+    """Autodelete delay for a channel: its /vc extend override, else guild default."""
+    override = get_channel_delete_delay(get_db_path(), channel.id)
+    if override is not None:
+        return max(0, override)
+    settings = get_settings(channel.guild.id)
+    return settings.get("autodelete_seconds") or DEFAULT_AUTODELETE_SECONDS
 
 
 def maybe_schedule_deletion(channel: discord.VoiceChannel) -> None:
@@ -306,12 +376,34 @@ def maybe_schedule_deletion(channel: discord.VoiceChannel) -> None:
     if get_ownership(channel.id) is None:
         return
 
-    settings = get_settings(channel.guild.id)
-    autodelete = settings.get("autodelete_seconds") or DEFAULT_AUTODELETE_SECONDS
+    delay = _delete_delay_for(channel)
 
     cancel_deletion(channel.id)
-    task = asyncio.create_task(schedule_deletion(channel, autodelete))
+    # v3: record the live deadline so the panel can show a countdown.
+    set_delete_at(channel.id, time.monotonic() + delay)
+    task = asyncio.create_task(schedule_deletion(channel, delay))
     set_delete_task(channel.id, task)
+
+
+def extend_deletion(channel: discord.VoiceChannel, delay_seconds: int) -> bool:
+    """Extend an empty temp channel's auto-delete delay (v3, ``/vc extend``).
+
+    Persists the override and, when a deletion is currently scheduled,
+    re-schedules it with the new delay. Returns False when the channel
+    is not a tracked temp channel.
+    """
+    from bot.utils.ownership import get_ownership
+
+    if get_ownership(channel.id) is None:
+        return False
+    cancel_deletion(channel.id)
+    if channel.members:
+        # Occupied: the override applies when the channel next empties.
+        return True
+    set_delete_at(channel.id, time.monotonic() + delay_seconds)
+    task = asyncio.create_task(schedule_deletion(channel, delay_seconds))
+    set_delete_task(channel.id, task)
+    return True
 
 
 # ------------------------------------------------------------------ #
