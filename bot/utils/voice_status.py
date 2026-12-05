@@ -1,4 +1,10 @@
-"""Dynamic status manager for the public Heaven voice channel."""
+"""Dynamic status manager for the public Heaven voice channel.
+
+v2: the status line now shows live VC count, total members in voice, and
+the 3 busiest channels, built by the pure :func:`build_status_text` so it
+can be unit-tested. The channel id is configurable via ``STATUS_CHANNEL_ID``
+in the environment (see :mod:`bot.config`).
+"""
 
 from __future__ import annotations
 
@@ -15,8 +21,17 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 
 # ------------------------------------------------------------------ #
 # Public VC where the dynamic channel status is displayed.
+# Overridable with the STATUS_CHANNEL_ID environment variable.
 # ------------------------------------------------------------------ #
 STATUS_CHANNEL_ID = 1522597888528617625
+
+
+def get_status_channel_id() -> int:
+    """Return the configured status channel id (env override wins)."""
+    try:
+        return int(config.STATUS_CHANNEL_ID)
+    except (TypeError, ValueError):
+        return STATUS_CHANNEL_ID
 
 
 def get_voice_user_count(guild: discord.Guild) -> int:
@@ -38,18 +53,68 @@ def get_voice_user_count(guild: discord.Guild) -> int:
     return len(members)
 
 
+def get_busiest_channels(
+    guild: discord.Guild,
+    *,
+    limit: int = 3,
+) -> list[tuple[str, int]]:
+    """Return the ``limit`` busiest voice channels as ``(name, members)``.
+
+    Channels with no members are skipped. Ties are broken by name so the
+    result is deterministic.
+    """
+    ranked = [
+        (channel.name, len(channel.members))
+        for channel in guild.voice_channels
+        if channel.members
+    ]
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    return ranked[:limit]
+
+
+def build_status_text(
+    *,
+    member_count: int,
+    voice_count: int,
+    voice_channel_count: int,
+    busiest: list[tuple[str, int]] | None = None,
+) -> str:
+    """Build the voice-status line shown on the public status VC.
+
+    Discord voice statuses are short (max 500 chars), so the busiest
+    channels are trimmed to three short entries. The animated-emoji
+    prefixes are the Heaven Society custom emojis; the text still reads
+    fine in servers that do not have them.
+    """
+    status = (
+        f"<a:members:1484600884926349402> "
+        f"Members: {member_count} • "
+        f"<a:voice:1502983156687437884> "
+        f"Voice: {voice_count} in {voice_channel_count} VCs"
+    )
+    if busiest:
+        top = " • ".join(
+            f"{name} ({count})" for name, count in busiest[:3]
+        )
+        candidate = f"{status} • 🔥 {top}"
+        if len(candidate) <= 500:
+            status = candidate
+    return status
+
+
 async def update_voice_status(guild: discord.Guild) -> None:
     """Update the public VC with current server statistics."""
 
     # -------------------------------------------------------------- #
     # Get the dedicated public status VC.
     # -------------------------------------------------------------- #
-    channel = guild.get_channel(STATUS_CHANNEL_ID)
+    status_channel_id = get_status_channel_id()
+    channel = guild.get_channel(status_channel_id)
 
     if channel is None:
         logger.warning(
             "Status VC %s was not found in guild %s.",
-            STATUS_CHANNEL_ID,
+            status_channel_id,
             guild.id,
         )
         return
@@ -57,7 +122,7 @@ async def update_voice_status(guild: discord.Guild) -> None:
     if not isinstance(channel, discord.VoiceChannel):
         logger.warning(
             "Status channel %s is not a voice channel.",
-            STATUS_CHANNEL_ID,
+            status_channel_id,
         )
         return
 
@@ -76,13 +141,21 @@ async def update_voice_status(guild: discord.Guild) -> None:
     voice_count = get_voice_user_count(guild)
 
     # -------------------------------------------------------------- #
+    # Live VC count + busiest channels (v2).
+    # -------------------------------------------------------------- #
+    voice_channel_count = sum(
+        1 for ch in guild.voice_channels if ch.members
+    )
+    busiest = get_busiest_channels(guild)
+
+    # -------------------------------------------------------------- #
     # Dynamic status text.
     # -------------------------------------------------------------- #
-    status = (
-        f"<a:members:1484600884926349402> "
-        f"Members: {member_count} • "
-        f"<a:voice:1502983156687437884> "
-        f"Voice Chat: {voice_count}"
+    status = build_status_text(
+        member_count=member_count,
+        voice_count=voice_count,
+        voice_channel_count=voice_channel_count,
+        busiest=busiest,
     )
 
     # -------------------------------------------------------------- #
@@ -90,7 +163,7 @@ async def update_voice_status(guild: discord.Guild) -> None:
     # -------------------------------------------------------------- #
     url = (
         f"{DISCORD_API_BASE}"
-        f"/channels/{STATUS_CHANNEL_ID}/voice-status"
+        f"/channels/{status_channel_id}/voice-status"
     )
 
     headers = {

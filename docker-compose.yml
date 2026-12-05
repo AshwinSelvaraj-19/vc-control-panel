@@ -1,0 +1,12 @@
+services:
+  vc-control:
+    build: .
+    container_name: heaven-vc-control
+    restart: unless-stopped
+    # Put your real values in a .env file next to this compose file.
+    # Never commit .env.
+    env_file:
+      - .env
+    volumes:
+      # Persist the local SQLite data (settings fallback, presets, stats).
+      - ./data:/app/data

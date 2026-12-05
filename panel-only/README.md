@@ -4,7 +4,7 @@ This is a **Python discord.py version of the DESIGNED panel** — the
 web UI at `~/workspace/your_files/vc-control-panel/vc-control-panel.html`
 (HEAVEN VOICE CONSOLE + Moderation / Channel / Voice / Heaven Console
 — Original cards). It is **not** the old repo panel: the old panel
-(`vc-control-src` @ `01c9d6f2`, `bot/utils/vc_control_panel.py`) had
+(`vc-control-panel` @ `01c9d6f2`, `bot/utils/vc_control_panel.py`) had
 only 14 buttons; this one implements all 30 unique actions from the
 designed UI, with real Discord calls.
 

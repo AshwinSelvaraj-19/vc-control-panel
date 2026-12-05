@@ -13,8 +13,11 @@ from discord.ui import (
     View,
 )
 
+from bot.settings_store import get_settings
+from bot.utils.logging_utils import log_action
+from bot.utils.ownership import can_claim, get_ownership, transfer_channel
 from bot.utils.permissions import can_control_voice_channel
-from bot.utils.ownership import get_ownership
+from bot.vc_logging import build_vc_event_embed, send_vc_log
 
 
 MAX_NAME_LENGTH = 100
@@ -350,6 +353,99 @@ class MemberActionView(View):
                     "❌ I don't have permission to change member access.",
                     ephemeral=True,
                 )
+
+            return
+
+        if self.action == "transfer":
+            # Only a tracked temp channel can change owners.
+            ownership = get_ownership(channel.id)
+
+            if ownership is None:
+                await interaction.response.send_message(
+                    "❌ Only temporary voice channels can change owners.",
+                    ephemeral=True,
+                )
+                return
+
+            if member.id == ownership.owner:
+                await interaction.response.send_message(
+                    "❌ That member already owns this channel.",
+                    ephemeral=True,
+                )
+                return
+
+            if member not in channel.members:
+                await interaction.response.send_message(
+                    "❌ The new owner must be inside the voice channel.",
+                    ephemeral=True,
+                )
+                return
+
+            old_owner_id = ownership.owner
+
+            try:
+                transfer_channel(channel.id, member.id)
+
+                # Grant the new owner full control overwrites.
+                new_overwrite = channel.overwrites_for(member)
+                new_overwrite.view_channel = True
+                new_overwrite.connect = True
+                new_overwrite.manage_channels = True
+                new_overwrite.move_members = True
+                new_overwrite.mute_members = True
+                new_overwrite.deafen_members = True
+                await channel.set_permissions(
+                    member,
+                    overwrite=new_overwrite,
+                    reason="Heaven VC Control Panel — transfer ownership",
+                )
+
+                # Clear the old owner's explicit control overwrites.
+                old_owner = channel.guild.get_member(old_owner_id)
+                if old_owner is not None:
+                    old_overwrite = channel.overwrites_for(old_owner)
+                    old_overwrite.manage_channels = None
+                    old_overwrite.move_members = None
+                    old_overwrite.mute_members = None
+                    old_overwrite.deafen_members = None
+                    await channel.set_permissions(
+                        old_owner,
+                        overwrite=old_overwrite,
+                        reason="Heaven VC Control Panel — transfer ownership",
+                    )
+
+            except discord.Forbidden:
+                await interaction.response.send_message(
+                    "❌ I don't have permission to change member access.",
+                    ephemeral=True,
+                )
+                return
+
+            log_action(
+                "VC_TRANSFER",
+                guild=channel.guild,
+                user=interaction.user,
+                channel=channel,
+                detail=f"new_owner_id={member.id}",
+            )
+            settings = get_settings(channel.guild.id)
+            await send_vc_log(
+                channel.guild,
+                settings.get("log_channel_id"),
+                build_vc_event_embed(
+                    "VC_TRANSFER",
+                    user_name=str(member),
+                    user_id=member.id,
+                    channel_name=channel.name,
+                    channel_id=channel.id,
+                    detail=f"Transferred by {interaction.user}.",
+                ),
+            )
+
+            await interaction.response.send_message(
+                f"👑 Ownership of **{channel.name}** transferred to {member.mention}.",
+                ephemeral=True,
+            )
 
             return
 
@@ -1155,6 +1251,120 @@ class VCControlPanelView(View):
             ephemeral=True,
         )
 
+    # -----------------------------------------------------------------
+    # Transfer (v2)
+    # -----------------------------------------------------------------
+
+    @discord.ui.button(
+        label="TRANSFER",
+        style=discord.ButtonStyle.secondary,
+        row=3,
+    )
+    async def transfer(
+        self,
+        interaction: discord.Interaction,
+        button: Button,
+    ) -> None:
+
+        await interaction.response.send_message(
+            "👑 Select the member to transfer ownership to:",
+            view=MemberActionView(self, "transfer"),
+            ephemeral=True,
+        )
+
+    # -----------------------------------------------------------------
+    # Claim (v2)
+    # -----------------------------------------------------------------
+
+    @discord.ui.button(
+        label="CLAIM",
+        style=discord.ButtonStyle.secondary,
+        row=3,
+    )
+    async def claim(
+        self,
+        interaction: discord.Interaction,
+        button: Button,
+    ) -> None:
+
+        channel = await _require_control(interaction)
+
+        if channel is None:
+            return
+
+        member = interaction.user
+
+        if not isinstance(member, discord.Member):
+            return
+
+        member_ids = [m.id for m in channel.members]
+        allowed, reason = can_claim(channel.id, member.id, member_ids)
+
+        if not allowed:
+            await interaction.response.send_message(
+                f"❌ {reason}",
+                ephemeral=True,
+            )
+            return
+
+        if not _bot_can(channel, "manage_channels"):
+            await interaction.response.send_message(
+                "❌ I don't have **Manage Channels** permission.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            transfer_channel(channel.id, member.id)
+
+            overwrite = channel.overwrites_for(member)
+            overwrite.view_channel = True
+            overwrite.connect = True
+            overwrite.manage_channels = True
+            overwrite.move_members = True
+            overwrite.mute_members = True
+            overwrite.deafen_members = True
+
+            await channel.set_permissions(
+                member,
+                overwrite=overwrite,
+                reason="Heaven VC Control Panel — claim ownership",
+            )
+
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "❌ I don't have permission to change member access.",
+                ephemeral=True,
+            )
+            return
+
+        log_action(
+            "VC_CLAIM",
+            guild=channel.guild,
+            user=member,
+            channel=channel,
+        )
+        settings = get_settings(channel.guild.id)
+        await send_vc_log(
+            channel.guild,
+            settings.get("log_channel_id"),
+            build_vc_event_embed(
+                "VC_CLAIM",
+                user_name=str(member),
+                user_id=member.id,
+                channel_name=channel.name,
+                channel_id=channel.id,
+                detail="Previous owner had left the channel.",
+            ),
+        )
+
+        await interaction.response.send_message(
+            f"🙋 You are now the owner of **{channel.name}**.",
+            ephemeral=True,
+        )
+
+        await self._refresh(interaction)
+
 
 # =====================================================================
 # Embed
@@ -1238,7 +1448,7 @@ def create_control_embed(
 
     embed.add_field(
         name="CHANNEL OPERATIONS",
-        value="`RENAME`  `LIMIT`",
+        value="`RENAME`  `LIMIT`  `TRANSFER`  `CLAIM`",
         inline=False,
     )
 

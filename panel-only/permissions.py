@@ -1,6 +1,6 @@
 """Trimmed permission check — only what vc_control_panel.py uses.
 
-Source: AshwinSelvaraj-19/vc-control-src @ 01c9d6f2
+Source: AshwinSelvaraj-19/vc-control-panel @ 01c9d6f2
 Original file: bot/utils/permissions.py (76 lines).
 
 Kept: PermissionLevel, can_control_voice_channel() (the only function

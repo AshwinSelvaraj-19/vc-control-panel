@@ -1,6 +1,6 @@
 """Trimmed ownership registry — only what vc_control_panel.py uses.
 
-Source: AshwinSelvaraj-19/vc-control-src @ 01c9d6f2
+Source: AshwinSelvaraj-19/vc-control-panel @ 01c9d6f2
 Original file: bot/utils/ownership.py (117 lines).
 
 Kept: ChannelOwnership, temp_channels / user_channels, register_channel,
