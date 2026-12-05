@@ -5,7 +5,7 @@ Source of the design: the web UI at
 (HEAVEN VOICE CONSOLE + Moderation / Channel / Voice / Heaven
 Console — Original cards). This file implements that design in
 Discord, with real discord.py calls — it is NOT the old repo panel
-(``vc-control-src`` @ 01c9d6f2, ``bot/utils/vc_control_panel.py``),
+(``vc-control-panel`` @ 01c9d6f2, ``bot/utils/vc_control_panel.py``),
 although it reuses that panel's patterns verbatim where the design
 matches it: ``VCControlPanelView``, ``RenameModal``, ``LimitModal``,
 ``MemberActionView``, ``MoveChannelView``, ``create_control_embed``,
