@@ -14,18 +14,48 @@ from bot.constants import (
     REQUIRED_PERMISSIONS,
     TEMP_CHANNEL_PREFIX,
 )
+from bot.cooldowns import CooldownStore, check_creation_allowed
 from bot.settings_store import all_settings, get_settings
 from bot.utils.logging_utils import log_action
 from bot.utils.ownership import (
     clear_delete_task,
+    count_channels_for_user,
     get_channel_for_user,
     register_channel,
     set_delete_task,
     unregister_channel,
 )
 from bot.utils.permanent_voice import get_permanent_channel_id
+from bot.vc_logging import build_vc_event_embed, send_vc_log
+from bot.vc_names import build_channel_name
 
 logger = logging.getLogger("bot.vc")
+
+# Shared anti-spam guard for temp channel creation (v2).
+creation_guard = CooldownStore()
+
+
+def check_temp_creation_allowed(
+    guild: discord.Guild,
+    member: discord.Member,
+) -> tuple[bool, str]:
+    """Apply the anti-spam guard (cooldown + max channels) for ``member``.
+
+    Returns ``(True, "")`` when creation may proceed, otherwise
+    ``(False, reason)`` with a user-facing reason.
+    """
+    settings = get_settings(guild.id)
+    return check_creation_allowed(
+        user_id=member.id,
+        owned_channel_count=count_channels_for_user(member.id),
+        max_channels_per_user=int(
+            settings.get("max_channels_per_user") or 1
+        ),
+        cooldown_seconds=int(
+            settings.get("create_cooldown_seconds") or 0
+        ),
+        store=creation_guard,
+    )
 
 
 # ------------------------------------------------------------------ #
@@ -99,14 +129,31 @@ def _channel_name(member: discord.Member) -> str:
 
 
 async def create_temp_channel(
-    guild: discord.Guild, member: discord.Member
+    guild: discord.Guild,
+    member: discord.Member,
+    *,
+    name: str | None = None,
 ) -> discord.VoiceChannel | None:
     """Create a temp voice channel under the configured category and move the member.
 
-    Returns the created channel, or None if validation fails or creation errors.
+    ``name`` overrides the default ``🎤 <display name>`` channel name
+    (used by ``/create vc``); it is sanitised and prefixed the same way.
+
+    Returns the created channel, or None if validation fails, the
+    anti-spam guard blocks creation, or creation errors.
     """
     ok, msg = validate_config(guild)
     if not ok:
+        return None
+
+    allowed, reason = check_temp_creation_allowed(guild, member)
+    if not allowed:
+        log_action(
+            "CONFIG_ERROR",
+            guild=guild,
+            user=member,
+            detail=f"temp creation blocked: {reason}",
+        )
         return None
 
     settings = get_settings(guild.id)
@@ -115,6 +162,11 @@ async def create_temp_channel(
 
     user_limit = settings.get("user_limit") or DEFAULT_LIMIT
     bitrate = settings.get("bitrate") or DEFAULT_BITRATE
+    channel_name = (
+        build_channel_name(name, is_temp_channel=True)
+        if name
+        else _channel_name(member)
+    )
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=True),
@@ -129,7 +181,7 @@ async def create_temp_channel(
 
     try:
         channel = await guild.create_voice_channel(
-            name=_channel_name(member),
+            name=channel_name,
             category=category,
             user_limit=user_limit,
             bitrate=bitrate,
@@ -144,7 +196,19 @@ async def create_temp_channel(
         return None
 
     register_channel(channel.id, member.id, guild.id)
+    creation_guard.mark_created(member.id)
     log_action("VC_CREATED", guild=guild, user=member, channel=channel)
+    await send_vc_log(
+        guild,
+        settings.get("log_channel_id"),
+        build_vc_event_embed(
+            "VC_CREATED",
+            user_name=str(member),
+            user_id=member.id,
+            channel_name=channel.name,
+            channel_id=channel.id,
+        ),
+    )
 
     try:
         await member.move_to(channel, reason="Moved to temp channel")
@@ -210,6 +274,17 @@ async def _delete_channel(channel: discord.VoiceChannel) -> None:
     try:
         await channel.delete(reason="Temp channel empty — autodelete")
         log_action("VC_DELETED", guild=channel.guild, channel=channel)
+        settings = get_settings(channel.guild.id)
+        await send_vc_log(
+            channel.guild,
+            settings.get("log_channel_id"),
+            build_vc_event_embed(
+                "VC_DELETED",
+                channel_name=channel.name,
+                channel_id=channel.id,
+                detail="Empty temp channel auto-deleted.",
+            ),
+        )
     except discord.NotFound:
         pass  # Already deleted.
     except discord.Forbidden:

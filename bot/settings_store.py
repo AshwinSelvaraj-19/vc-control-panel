@@ -1,18 +1,25 @@
-"""Guild VC settings store backed by Supabase with a write-through in-memory cache.
+"""Guild VC settings store backed by Supabase — with a local SQLite fallback.
 
 The public surface (:func:`get_settings`, :func:`update_settings`,
 :func:`clear_settings`, :func:`all_settings`) keeps the exact synchronous
-signatures and semantics of the original in-memory implementation. Callers
-do **not** need modification.
+signatures and semantics of the v1 implementation. Callers do **not**
+need modification.
 
 Persistence details
 -------------------
-All settings are written to ``public.guild_settings`` (Supabase / Postgres).
+* **Supabase configured** (``SUPABASE_URL`` + ``SUPABASE_KEY`` set):
+  settings are written to ``public.guild_settings`` (Supabase / Postgres),
+  exactly as in v1.
+* **Supabase absent**: settings are written to a local SQLite file
+  (``data/vc_control.db`` by default, see :mod:`bot.config` ``DATA_DIR``)
+  via :mod:`bot.sqlite_settings`, using the same table shape. The bot
+  works fully offline with zero configuration beyond the Discord token.
+
 An in-memory dict is used as a write-through cache so that the hot path
 (:func:`get_settings` inside ``on_voice_state_update``) never hits the
-network.
+network or disk.
 
-On first access for a guild the cache is lazy-loaded from the database. To
+On first access for a guild the cache is lazy-loaded from the backend. To
 ensure :func:`all_settings` reflects persisted data after process restart,
 call :func:`preload_all_settings` once early during startup from an async
 context (e.g. ``on_ready``) via ``asyncio.to_thread``.
@@ -22,30 +29,56 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Optional, Union
+from pathlib import Path
+from typing import Any, Union
 
 from postgrest import APIError as PostgrestAPIError
 
-from bot.constants import DEFAULT_AUTODELETE_SECONDS, DEFAULT_BITRATE, DEFAULT_LIMIT
+from bot.config import config
+from bot.constants import (
+    DEFAULT_AUTODELETE_SECONDS,
+    DEFAULT_BITRATE,
+    DEFAULT_CREATE_COOLDOWN_SECONDS,
+    DEFAULT_IDLE_MINUTES,
+    DEFAULT_LIMIT,
+    DEFAULT_MAX_CHANNELS_PER_USER,
+)
+from bot.sqlite_settings import (
+    sqlite_delete_row,
+    sqlite_select_all_rows,
+    sqlite_select_row,
+    sqlite_upsert_row,
+)
 from bot.supabase_client import get_client
 
 logger = logging.getLogger("bot.settings")
 
 _TABLE: str = "guild_settings"
 
-# guild_id -> {category_id, lobby_id, user_limit, bitrate, autodelete_seconds}
+# guild_id -> settings dict (see _defaults for the full key list)
 _store: dict[int, dict[str, Any]] = {}
 
-# Tracks which guilds have been lazy-loaded from the database (even if the
-# row did not exist in Supabase). This prevents us from re-querying the DB
-# on every voice state event for an unconfigured guild.
+# Tracks which guilds have been lazy-loaded from the backend (even if the
+# row did not exist). This prevents us from re-querying the DB on every
+# voice state event for an unconfigured guild.
 _checked_guilds: set[int] = set()
 
 
 # Sentinel returned by ``_select_row`` to signal a database-request failure
-# (network, auth, client unavailable, postgrest error …). Distinct from
-# ``None`` which means "row confirmed absent".
+# (network, auth, postgrest error …). Distinct from ``None`` which means
+# "row confirmed absent".
 _DB_ERROR: Any = object()
+
+
+def get_db_path() -> Path:
+    """Path of the local SQLite file used by the fallback backend."""
+    return Path(config.DATA_DIR) / "vc_control.db"
+
+
+def reset_store_state() -> None:
+    """Clear the in-memory cache (used by tests to isolate cases)."""
+    _store.clear()
+    _checked_guilds.clear()
 
 
 # ------------------------------------------------------------------ #
@@ -57,7 +90,7 @@ def _defaults() -> dict[str, Any]:
     """Return the default settings record for a new guild.
 
     These defaults are the *application* defaults. They are not written
-    to the database unless :func:`update_settings` is subsequently called
+    to the backend unless :func:`update_settings` is subsequently called
     with at least one change — matching the original behaviour of never
     writing a "default-only" row.
     """
@@ -67,15 +100,20 @@ def _defaults() -> dict[str, Any]:
         "user_limit": DEFAULT_LIMIT,
         "bitrate": DEFAULT_BITRATE,
         "autodelete_seconds": DEFAULT_AUTODELETE_SECONDS,
+        "idle_minutes": DEFAULT_IDLE_MINUTES,
+        "log_channel_id": None,
+        "max_channels_per_user": DEFAULT_MAX_CHANNELS_PER_USER,
+        "create_cooldown_seconds": DEFAULT_CREATE_COOLDOWN_SECONDS,
     }
 
 
 def _row_to_settings(row: dict[str, Any]) -> dict[str, Any]:
-    """Translate a Supabase row into the settings dict expected by callers.
+    """Translate a backend row into the settings dict expected by callers.
 
     Fields in the database that are not part of the VC-settings contract
-    (``prefix``, ``created_at``, ``updated_at``) are preserved during
-    writes but never returned through the public API.
+    (``created_at``, ``updated_at``) are preserved during writes but never
+    returned through the public API. Missing columns (e.g. a Supabase
+    table created before the v2 migration) fall back to defaults.
     """
     return {
         "category_id": row.get("category_id"),
@@ -85,11 +123,21 @@ def _row_to_settings(row: dict[str, Any]) -> dict[str, Any]:
         "autodelete_seconds": _int_or_default(
             row.get("autodelete_seconds"), DEFAULT_AUTODELETE_SECONDS
         ),
+        "idle_minutes": _int_or_default(
+            row.get("idle_minutes"), DEFAULT_IDLE_MINUTES
+        ),
+        "log_channel_id": row.get("log_channel_id"),
+        "max_channels_per_user": _int_or_default(
+            row.get("max_channels_per_user"), DEFAULT_MAX_CHANNELS_PER_USER
+        ),
+        "create_cooldown_seconds": _int_or_default(
+            row.get("create_cooldown_seconds"), DEFAULT_CREATE_COOLDOWN_SECONDS
+        ),
     }
 
 
 def _settings_to_row(guild_id: int, settings: dict[str, Any], *, is_new: bool) -> dict[str, Any]:
-    """Translate a settings dict into a row payload for Supabase.
+    """Translate a settings dict into a row payload for the backend.
 
     ``is_new`` controls whether ``created_at`` is included alongside
     ``updated_at``.
@@ -102,6 +150,10 @@ def _settings_to_row(guild_id: int, settings: dict[str, Any], *, is_new: bool) -
         "user_limit": settings.get("user_limit"),
         "bitrate": settings.get("bitrate"),
         "autodelete_seconds": settings.get("autodelete_seconds"),
+        "idle_minutes": settings.get("idle_minutes"),
+        "log_channel_id": settings.get("log_channel_id"),
+        "max_channels_per_user": settings.get("max_channels_per_user"),
+        "create_cooldown_seconds": settings.get("create_cooldown_seconds"),
         "updated_at": now,
     }
     if is_new:
@@ -120,25 +172,28 @@ def _int_or_default(value: Any, default: int) -> int:
 
 
 # ------------------------------------------------------------------ #
-# Internal database helpers
+# Internal backend helpers (Supabase primary, SQLite fallback)
 # ------------------------------------------------------------------ #
 
 
-def _select_row(guild_id: int) -> Union[dict[str, Any], None, Any]:
-    """Fetch a single row from the settings table.
+def _backend_is_supabase() -> bool:
+    """True when a Supabase client is available; False → SQLite fallback."""
+    return get_client() is not None
 
-    Returns
-    -------
-    dict
-        The row when one exists for ``guild_id``.
-    None
-        The query reached the database successfully but no row matched
-        (confirmed "row not found").
-    _DB_ERROR
-        The database request failed (client unavailable, network error,
-        Postgrest exception …). Callers MUST NOT permanently mark the
-        guild as successfully checked; a later call should retry.
+
+def _select_row(guild_id: int) -> Union[dict[str, Any], None, Any]:
+    """Fetch a single row from the active backend.
+
+    Returns a dict, None ("row confirmed absent"), or ``_DB_ERROR``
+    (the request itself failed — callers must not mark the guild checked).
     """
+    if _backend_is_supabase():
+        return _supabase_select_row(guild_id)
+    row = sqlite_select_row(get_db_path(), guild_id)
+    return row  # None when absent; SQLite errors are already swallowed
+
+
+def _supabase_select_row(guild_id: int) -> Union[dict[str, Any], None, Any]:
     client = get_client()
     if client is None:
         return _DB_ERROR
@@ -168,7 +223,13 @@ def _select_row(guild_id: int) -> Union[dict[str, Any], None, Any]:
 
 
 def _select_all_rows() -> list[dict[str, Any]]:
-    """Fetch every row from the settings table. Returns ``[]`` on error."""
+    """Fetch every row from the active backend. Returns ``[]`` on error."""
+    if _backend_is_supabase():
+        return _supabase_select_all_rows()
+    return sqlite_select_all_rows(get_db_path())
+
+
+def _supabase_select_all_rows() -> list[dict[str, Any]]:
     client = get_client()
     if client is None:
         return []
@@ -184,11 +245,14 @@ def _select_all_rows() -> list[dict[str, Any]]:
 
 
 def _upsert_row(guild_id: int, merged: dict[str, Any], *, row_existed: bool) -> bool:
-    """Upsert a full settings record. Returns ``True`` on success.
+    """Upsert a full settings record on the active backend."""
+    if _backend_is_supabase():
+        return _supabase_upsert_row(guild_id, merged, row_existed=row_existed)
+    row = _settings_to_row(guild_id, merged, is_new=not row_existed)
+    return sqlite_upsert_row(get_db_path(), guild_id, row)
 
-    A full upsert (not a partial patch) keeps the logic simple: the
-    caller is responsible for merging with prior state before calling.
-    """
+
+def _supabase_upsert_row(guild_id: int, merged: dict[str, Any], *, row_existed: bool) -> bool:
     client = get_client()
     if client is None:
         logger.error(
@@ -216,6 +280,12 @@ def _upsert_row(guild_id: int, merged: dict[str, Any], *, row_existed: bool) -> 
 
 def _delete_row(guild_id: int) -> bool:
     """Delete a row by PK. Returns ``True`` on success or row absent."""
+    if _backend_is_supabase():
+        return _supabase_delete_row(guild_id)
+    return sqlite_delete_row(get_db_path(), guild_id)
+
+
+def _supabase_delete_row(guild_id: int) -> bool:
     client = get_client()
     if client is None:
         logger.error(
@@ -249,14 +319,15 @@ def get_settings(guild_id: int) -> dict[str, Any]:
     """Return the VC settings for ``guild_id``, creating defaults if absent.
 
     Cache-happy: served from the in-memory dict on the hot path. On cache
-    miss the database is consulted. If the database reports "no row", mark the
-    guild checked so we don't re-query every voice event. If the *request
-    itself fails, leave the guild UNCHECKED so a later call can retry.
+    miss the backend is consulted. If the backend reports "no row", mark
+    the guild checked so we don't re-query every voice event. If the
+    *request itself fails, leave the guild UNCHECKED so a later call can
+    retry.
     """
     if guild_id in _store:
         return _store[guild_id]
 
-    # Lazy-load from Supabase on first access for this guild.
+    # Lazy-load from the backend on first access for this guild.
     if guild_id in _checked_guilds:
         settings = _defaults()
         _store[guild_id] = settings
@@ -270,7 +341,7 @@ def get_settings(guild_id: int) -> dict[str, Any]:
         _store[guild_id] = settings
         return _store[guild_id]
 
-    # DB query reached successfully (row found or confirmed absent — mark checked.
+    # Backend reached successfully (row found or confirmed absent — mark checked.
     _checked_guilds.add(guild_id)
 
     if isinstance(result, dict):
@@ -288,18 +359,18 @@ def update_settings(guild_id: int, updates: dict[str, Any]) -> dict[str, Any]:
 
     Only keys present in ``updates`` are overwritten; all other fields
     retain their previous value. The merge is performed against the
-    cache first, falling back to a DB read and then defaults so that
+    cache first, falling back to a backend read and then defaults so that
     unspecified fields are never clobbered with ``None`` or default
     values.
 
-    The merged record is persisted to Supabase via a safe upsert on
-    conflict of ``guild_id``. If the persistence step fails, the cache
-    is still updated so the running process observes the change; the
-    failure is clearly logged so an operator can investigate.
+    The merged record is persisted via a safe upsert on conflict of
+    ``guild_id``. If the persistence step fails, the cache is still
+    updated so the running process observes the change; the failure is
+    clearly logged so an operator can investigate.
 
-    ``_checked_guilds`` is only updated when the DB is actually reached
-    (either a successful read OR a successful write) so that a transient
-    DB outage does not permanently disable retries.
+    ``_checked_guilds`` is only updated when the backend is actually
+    reached (either a successful read OR a successful write) so that a
+    transient outage does not permanently disable retries.
     """
     # --- Merge on top of existing state ------------------------------ #
     if guild_id in _store:
@@ -332,10 +403,10 @@ def update_settings(guild_id: int, updates: dict[str, Any]) -> dict[str, Any]:
             guild_id,
         )
 
-    # --- Update cache (write-through even on DB failure for session) - #
+    # --- Update cache (write-through even on failure for session) ---- #
     _store[guild_id] = merged
 
-    # Only mark the guild checked if we successfully talked to the DB
+    # Only mark the guild checked if we successfully talked to the backend
     # via read OR write — prevents transient outage from poisoning retries.
     if db_read_reached or write_ok:
         _checked_guilds.add(guild_id)
@@ -344,7 +415,7 @@ def update_settings(guild_id: int, updates: dict[str, Any]) -> dict[str, Any]:
 
 
 def clear_settings(guild_id: int) -> None:
-    """Remove a guild's settings entry entirely (cache + database)."""
+    """Remove a guild's settings entry entirely (cache + backend)."""
     ok = _delete_row(guild_id)
     if not ok:
         logger.warning(
@@ -372,10 +443,10 @@ def all_settings() -> dict[int, dict[str, Any]]:
 
 
 def preload_all_settings() -> int:
-    """Populate the in-memory cache from all rows in Supabase.
+    """Populate the in-memory cache from all rows in the backend.
 
     Returns the number of guilds loaded. Safe to call multiple times
-    (subsequent calls re-sync the cache from the database).
+    (subsequent calls re-sync the cache from the backend).
 
     This is a synchronous function; invoke it from the async bot
     startup hook via ``asyncio.to_thread(preload_all_settings)``.
@@ -391,5 +462,5 @@ def preload_all_settings() -> int:
         _store[gid] = _row_to_settings(row)
         _checked_guilds.add(gid)
         loaded += 1
-    logger.info("Preloaded %d guild settings from Supabase.", loaded)
+    logger.info("Preloaded %d guild settings from the backend.", loaded)
     return loaded

@@ -82,6 +82,59 @@ def get_channel_for_user(user_id: int) -> int | None:
     return user_channels.get(user_id)
 
 
+def transfer_channel(
+    channel_id: int, new_owner_id: int
+) -> ChannelOwnership | None:
+    """Move ownership of a temp channel to ``new_owner_id``.
+
+    Updates both mappings (channel → owner and owner → channel). The old
+    owner loses their reverse mapping. Returns the updated record, or
+    None when the channel is not a tracked temp channel.
+    """
+    ownership = temp_channels.get(channel_id)
+    if ownership is None:
+        return None
+    user_channels.pop(ownership.owner, None)
+    ownership.owner = new_owner_id
+    user_channels[new_owner_id] = channel_id
+    return ownership
+
+
+def can_claim(
+    channel_id: int,
+    claimer_id: int,
+    channel_member_ids: list[int] | set[int],
+) -> tuple[bool, str]:
+    """Decide whether ``claimer_id`` may claim a temp channel.
+
+    Claim rules (``/vc claim``):
+    - The channel must be a tracked temp channel.
+    - The current owner must have left the channel (owner id not in
+      ``channel_member_ids``) — you cannot claim a channel whose owner
+      is still inside.
+    - The claimer must be inside the channel.
+    - The claimer must not already own the channel.
+
+    Returns ``(True, "")`` when the claim is allowed, otherwise
+    ``(False, reason)``.
+    """
+    ownership = temp_channels.get(channel_id)
+    if ownership is None:
+        return False, "This is not a temporary voice channel."
+    if ownership.owner == claimer_id:
+        return False, "You already own this channel."
+    if claimer_id not in channel_member_ids:
+        return False, "You must be inside the channel to claim it."
+    if ownership.owner in channel_member_ids:
+        return False, "The channel owner is still here — you cannot claim it yet."
+    return True, ""
+
+
+def count_channels_for_user(user_id: int) -> int:
+    """Number of temp channels owned by ``user_id`` (0 or 1 in practice)."""
+    return 1 if user_id in user_channels else 0
+
+
 def set_delete_task(channel_id: int, task: asyncio.Task[None]) -> None:
     """Attach (or replace) the pending deletion task for a channel."""
     ownership = temp_channels.get(channel_id)
