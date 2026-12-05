@@ -95,13 +95,20 @@ class VCBot(commands.Bot):
             VcCommandsCog,
         )
 
-        await self.add_cog(SettingsCog(self))
-        await self.add_cog(VoiceListenerCog(self))
-        await self.add_cog(VcCommandsCog(self))
-        await self.add_cog(CreateCommandsCog(self))
-        await self.add_cog(HelpCog(self))
-
-        logger.info("Production cogs loaded successfully.")
+        # v3: load cogs concurrently instead of one by one — startup is
+        # bound by the slowest cog, not the sum of all five.
+        started = asyncio.get_running_loop().time()
+        await asyncio.gather(
+            self.add_cog(SettingsCog(self)),
+            self.add_cog(VoiceListenerCog(self)),
+            self.add_cog(VcCommandsCog(self)),
+            self.add_cog(CreateCommandsCog(self)),
+            self.add_cog(HelpCog(self)),
+        )
+        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+        logger.info(
+            "Production cogs loaded successfully in %.0f ms.", elapsed_ms
+        )
 
         # Sync slash commands: to one guild instantly when GUILD_ID is
         # set, otherwise globally (can take up to an hour to propagate).
@@ -346,6 +353,15 @@ class VCBot(commands.Bot):
             except asyncio.CancelledError:
                 pass
 
+        # v3: flush batched voice sessions so no time is lost on shutdown.
+        listener = self.get_cog("VoiceListenerCog")
+        accumulator = getattr(listener, "sessions", None)
+        if accumulator is not None:
+            try:
+                await asyncio.to_thread(accumulator.flush, get_db_path())
+            except Exception:
+                logger.exception("Session flush failed on shutdown.")
+
         await super().close()
 
 
@@ -359,6 +375,9 @@ def check_config() -> int:
     Prints a summary and returns 0 when the bot can start, 1 otherwise.
     Never prints secret values.
     """
+    import time as _time
+
+    started = _time.monotonic()
     ok = True
     print("Heaven VC Control — configuration check")
     print("----------------------------------------")
@@ -385,6 +404,9 @@ def check_config() -> int:
     print(f"DATA_DIR: {config.DATA_DIR}")
     print("----------------------------------------")
     print("OK" if ok else "FAILED")
+    # v3: timing line so a slow config check is visible, not mysterious.
+    elapsed_ms = (_time.monotonic() - started) * 1000
+    print(f"Checked in {elapsed_ms:.0f} ms.")
     return 0 if ok else 1
 
 

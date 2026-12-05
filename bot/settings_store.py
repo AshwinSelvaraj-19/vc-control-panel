@@ -19,6 +19,14 @@ An in-memory dict is used as a write-through cache so that the hot path
 (:func:`get_settings` inside ``on_voice_state_update``) never hits the
 network or disk.
 
+v3: cached entries expire after ``SETTINGS_CACHE_TTL_SECONDS`` (60 s) and
+are then re-read from the backend — an external settings change (another
+process, the Supabase dashboard) shows up within a minute instead of
+never. Writes refresh the timestamp immediately, so a write is always
+visible right away. On a backend *error* the stale entry is kept and its
+timestamp refreshed, so an outage degrades to one retry per minute
+instead of one backend hit per voice event.
+
 On first access for a guild the cache is lazy-loaded from the backend. To
 ensure :func:`all_settings` reflects persisted data after process restart,
 call :func:`preload_all_settings` once early during startup from an async
@@ -28,9 +36,10 @@ context (e.g. ``on_ready``) via ``asyncio.to_thread``.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Callable, Union
 
 from postgrest import APIError as PostgrestAPIError
 
@@ -42,6 +51,7 @@ from bot.constants import (
     DEFAULT_IDLE_MINUTES,
     DEFAULT_LIMIT,
     DEFAULT_MAX_CHANNELS_PER_USER,
+    SETTINGS_CACHE_TTL_SECONDS,
 )
 from bot.sqlite_settings import (
     sqlite_delete_row,
@@ -57,6 +67,13 @@ _TABLE: str = "guild_settings"
 
 # guild_id -> settings dict (see _defaults for the full key list)
 _store: dict[int, dict[str, Any]] = {}
+
+# guild_id -> monotonic timestamp when the cache entry was last refreshed
+# (v3 TTL). An entry older than SETTINGS_CACHE_TTL_SECONDS is re-read.
+_store_ts: dict[int, float] = {}
+
+# Clock indirection so tests can advance time deterministically.
+_clock: Callable[[], float] = time.monotonic
 
 # Tracks which guilds have been lazy-loaded from the backend (even if the
 # row did not exist). This prevents us from re-querying the DB on every
@@ -78,7 +95,16 @@ def get_db_path() -> Path:
 def reset_store_state() -> None:
     """Clear the in-memory cache (used by tests to isolate cases)."""
     _store.clear()
+    _store_ts.clear()
     _checked_guilds.clear()
+
+
+def _cache_fresh(guild_id: int) -> bool:
+    """True when the cached entry for ``guild_id`` is still within TTL."""
+    stamp = _store_ts.get(guild_id)
+    if stamp is None:
+        return False
+    return (_clock() - stamp) < SETTINGS_CACHE_TTL_SECONDS
 
 
 # ------------------------------------------------------------------ #
@@ -318,27 +344,30 @@ def _supabase_delete_row(guild_id: int) -> bool:
 def get_settings(guild_id: int) -> dict[str, Any]:
     """Return the VC settings for ``guild_id``, creating defaults if absent.
 
-    Cache-happy: served from the in-memory dict on the hot path. On cache
-    miss the backend is consulted. If the backend reports "no row", mark
-    the guild checked so we don't re-query every voice event. If the
-    *request itself fails, leave the guild UNCHECKED so a later call can
-    retry.
+    Cache-happy: served from the in-memory dict on the hot path while the
+    entry is within its 60 s TTL (v3). On cache miss / expiry the backend
+    is consulted. If the backend reports "no row", mark the guild checked
+    so we don't re-query every voice event. If the *request itself fails,
+    keep serving the stale entry (or defaults) and refresh its timestamp
+    so the next retry happens at most once per TTL, not once per event.
     """
-    if guild_id in _store:
+    if guild_id in _store and _cache_fresh(guild_id):
         return _store[guild_id]
 
     # Lazy-load from the backend on first access for this guild.
-    if guild_id in _checked_guilds:
+    if guild_id in _checked_guilds and guild_id not in _store:
         settings = _defaults()
         _store[guild_id] = settings
+        _store_ts[guild_id] = _clock()
         return _store[guild_id]
 
     result = _select_row(guild_id)
 
     if result is _DB_ERROR:
-        # Safe fallback to defaults, but DO NOT mark checked — allow retries later.
-        settings = _defaults()
-        _store[guild_id] = settings
+        # Serve stale cache (or defaults) and back off until the TTL ends.
+        if guild_id not in _store:
+            _store[guild_id] = _defaults()
+        _store_ts[guild_id] = _clock()
         return _store[guild_id]
 
     # Backend reached successfully (row found or confirmed absent — mark checked.
@@ -351,6 +380,7 @@ def get_settings(guild_id: int) -> dict[str, Any]:
         settings = _defaults()
 
     _store[guild_id] = settings
+    _store_ts[guild_id] = _clock()
     return _store[guild_id]
 
 
@@ -404,7 +434,9 @@ def update_settings(guild_id: int, updates: dict[str, Any]) -> dict[str, Any]:
         )
 
     # --- Update cache (write-through even on failure for session) ---- #
+    # A write refreshes the TTL immediately (v3 invalidation-on-write).
     _store[guild_id] = merged
+    _store_ts[guild_id] = _clock()
 
     # Only mark the guild checked if we successfully talked to the backend
     # via read OR write — prevents transient outage from poisoning retries.
@@ -423,6 +455,7 @@ def clear_settings(guild_id: int) -> None:
             guild_id,
         )
     _store.pop(guild_id, None)
+    _store_ts.pop(guild_id, None)
     _checked_guilds.discard(guild_id)
 
 
@@ -460,6 +493,7 @@ def preload_all_settings() -> int:
             logger.warning("Skipping guild_settings row with invalid guild_id: %r", row)
             continue
         _store[gid] = _row_to_settings(row)
+        _store_ts[gid] = _clock()
         _checked_guilds.add(gid)
         loaded += 1
     logger.info("Preloaded %d guild settings from the backend.", loaded)
