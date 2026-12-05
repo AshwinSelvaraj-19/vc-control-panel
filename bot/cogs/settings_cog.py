@@ -27,8 +27,14 @@ from bot.constants import (
     MIN_LIMIT,
     MIN_MAX_CHANNELS_PER_USER,
 )
-from bot.settings_store import clear_settings, get_settings, update_settings
+from bot.settings_store import (
+    clear_settings,
+    get_db_path,
+    get_settings,
+    update_settings,
+)
 from bot.utils.permissions import is_admin
+from bot.vc_data import add_lobby, list_lobbies, remove_lobby
 
 
 async def _admin_check(interaction: discord.Interaction) -> bool:
@@ -71,6 +77,131 @@ class SettingsCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+
+    # ------------------------------------------------------------------ #
+    # /settings vc lobby-add <channel> <category> [preset]  (v3)
+    #
+    # NOTE: discord.py allows groups nested at most ONE level deep, so
+    # multi-lobby commands live flat under /settings vc (lobby-add /
+    # lobby-list / lobby-remove) instead of a nested "lobbies" group.
+    # ------------------------------------------------------------------ #
+
+    @vc.command(name="lobby-add", description="Add a Join to Create lobby with its own category and optional preset.")
+    @app_commands.describe(
+        channel="The lobby voice channel that triggers temp VC creation.",
+        category="The category temp VCs from this lobby are created in.",
+        preset="Optional preset applied to VCs created from this lobby.",
+    )
+    async def lobbies_add(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.VoiceChannel,
+        category: discord.CategoryChannel,
+        preset: str | None = None,
+    ) -> None:
+        if not await _admin_check(interaction):
+            return
+        assert interaction.guild is not None
+        from bot.vc_data import get_preset
+
+        preset_name = None
+        if preset:
+            if get_preset(get_db_path(), interaction.guild.id, preset.strip()) is None:
+                await _reply(
+                    interaction,
+                    f"No preset named **{preset.strip()}** in this server. "
+                    "See `/vc preset list`.",
+                )
+                return
+            preset_name = preset.strip()
+        ok, error = add_lobby(
+            get_db_path(),
+            interaction.guild.id,
+            channel.id,
+            category.id,
+            preset_name,
+        )
+        if not ok:
+            await _reply(interaction, error)
+            return
+        detail = f"Lobby **{channel.name}** added → category **{category.name}**"
+        if preset_name:
+            detail += f" · preset **{preset_name}**"
+        detail += "."
+        await _reply(interaction, detail)
+
+    # ------------------------------------------------------------------ #
+    # /settings vc lobby-list  (v3)
+    # ------------------------------------------------------------------ #
+
+    @vc.command(name="lobby-list", description="List all configured Join to Create lobbies.")
+    async def lobbies_list(self, interaction: discord.Interaction) -> None:
+        if not await _admin_check(interaction):
+            return
+        guild = interaction.guild
+        assert guild is not None
+        settings = get_settings(guild.id)
+        lines: list[str] = []
+        if settings.get("lobby_id"):
+            lobby = guild.get_channel(int(settings["lobby_id"]))
+            category = guild.get_channel(int(settings["category_id"] or 0))
+            lines.append(
+                f"**{lobby.name if lobby else 'Deleted lobby'}** → "
+                f"{category.name if category else 'no category'} "
+                "(default lobby)"
+            )
+        for lobby_row in list_lobbies(get_db_path(), guild.id):
+            lobby = guild.get_channel(int(lobby_row["lobby_id"]))
+            category = guild.get_channel(int(lobby_row["category_id"]))
+            preset = lobby_row.get("preset_name")
+            lines.append(
+                f"**{lobby.name if lobby else 'Deleted lobby'}** → "
+                f"{category.name if category else 'no category'}"
+                + (f" · preset **{preset}**" if preset else "")
+            )
+        if not lines:
+            await _reply(
+                interaction,
+                "No lobbies configured yet. Set the default with "
+                "`/settings vc lobby`, or add extras with "
+                "`/settings vc lobby-add`.",
+            )
+            return
+        embed = discord.Embed(
+            title="🚪 Join to Create lobbies",
+            description="\n".join(lines),
+            colour=discord.Colour.blurple(),
+        )
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    # ------------------------------------------------------------------ #
+    # /settings vc lobby-remove <channel>  (v3)
+    # ------------------------------------------------------------------ #
+
+    @vc.command(name="lobby-remove", description="Remove a Join to Create lobby.")
+    @app_commands.describe(channel="The lobby channel to remove.")
+    async def lobbies_remove(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.VoiceChannel,
+    ) -> None:
+        if not await _admin_check(interaction):
+            return
+        assert interaction.guild is not None
+        removed = remove_lobby(
+            get_db_path(), interaction.guild.id, channel.id
+        )
+        if not removed:
+            await _reply(
+                interaction,
+                f"**{channel.name}** is not a registered extra lobby. "
+                "(The default lobby is set with `/settings vc lobby`.)",
+            )
+            return
+        await _reply(interaction, f"Lobby **{channel.name}** removed.")
 
     # ------------------------------------------------------------------ #
     # /settings vc category <category>
@@ -263,6 +394,12 @@ class SettingsCog(commands.Cog):
         )
         embed.add_field(name="Category", value=_channel_name(settings.get("category_id"), "category"), inline=True)
         embed.add_field(name="Lobby", value=_channel_name(settings.get("lobby_id"), "channel"), inline=True)
+        extra_lobbies = list_lobbies(get_db_path(), guild.id)
+        embed.add_field(
+            name="Extra lobbies",
+            value=str(len(extra_lobbies)) if extra_lobbies else "None",
+            inline=True,
+        )
         embed.add_field(name="Log channel", value=_channel_name(settings.get("log_channel_id"), "channel"), inline=True)
         embed.add_field(name="User limit", value="Unlimited" if limit == 0 else str(limit), inline=True)
         embed.add_field(name="Bitrate", value=f"{bitrate_kbps} kbps", inline=True)

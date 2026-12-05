@@ -55,18 +55,21 @@ class CreateCommandsCog(commands.Cog):
             )
             return
 
-        # Check if user is in the configured lobby
-        settings = get_settings(guild.id)
-        lobby_id = settings.get("lobby_id")
-        if not lobby_id:
-            await interaction.response.send_message(
-                "Join to Create lobby is not configured.", ephemeral=True
-            )
-            return
+        # Check if user is in a configured lobby (legacy or multi-lobby, v3)
+        from bot.lobbies import resolve_lobby
+        from bot.settings_store import get_db_path
+        from bot.vc_data import list_lobbies
 
-        if member.voice.channel.id != lobby_id:
+        settings = get_settings(guild.id)
+        lobby = resolve_lobby(
+            member.voice.channel.id,
+            legacy_lobby_id=settings.get("lobby_id"),
+            legacy_category_id=settings.get("category_id"),
+            lobbies=list_lobbies(get_db_path(), guild.id),
+        )
+        if lobby is None:
             await interaction.response.send_message(
-                "You must be connected to the Join to Create lobby first.",
+                "You must be connected to a Join to Create lobby first.",
                 ephemeral=True,
             )
             return
@@ -96,7 +99,17 @@ class CreateCommandsCog(commands.Cog):
             await interaction.response.send_message(reason, ephemeral=True)
             return
 
-        channel = await create_temp_channel(guild, member, name=cleaned)
+        # v3: create under the lobby's own category, with its preset.
+        lobby_category = guild.get_channel(lobby["category_id"])
+        channel = await create_temp_channel(
+            guild,
+            member,
+            name=cleaned,
+            category=lobby_category
+            if isinstance(lobby_category, discord.CategoryChannel)
+            else None,
+            preset_name=lobby.get("preset_name"),
+        )
         if channel is None:
             await interaction.response.send_message(
                 "Failed to create the temporary voice channel. "
