@@ -1,24 +1,27 @@
 """Bot entry point — loads cogs and starts the bot.
 
-Commands are triggered by mentioning the bot followed by ``?``, e.g.::
+v2 uses real slash commands (``/vc lock``, ``/settings vc limit 5`` …).
+The v1 mention-prefix commands (``@Bot ?vc lock``) are removed — the
+README always described slash commands, and v2 makes that true.
 
-    @Bot ?vc lock
-    @Bot ?settings vc limit 5
+Usage::
 
-The mention-plus-``?`` prefix is enforced by overriding
-:meth:`commands.Bot.get_prefix` — a bare ``?`` prefix is never accepted.
+    python main.py                 # start the bot
+    python main.py --check-config  # validate configuration, exit 0/1
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
+import sys
 
 import discord
 from discord.ext import commands
 
 from bot.config import config
-from bot.settings_store import preload_all_settings
+from bot.settings_store import get_db_path, preload_all_settings
 from bot.utils.permanent_voice import (
     connect_to_permanent_voice,
     get_permanent_channel_id,
@@ -55,25 +58,6 @@ intents.message_content = True
 
 
 # ------------------------------------------------------------------
-# Mention-only command prefix
-# ------------------------------------------------------------------
-
-def _mention_prefix(
-    bot: commands.Bot,
-    _message: discord.Message,
-) -> list[str]:
-    """Return the only accepted command prefixes."""
-
-    if bot.user is None:
-        return []
-
-    return [
-        f"<@{bot.user.id}> ?",
-        f"<@!{bot.user.id}> ?",
-    ]
-
-
-# ------------------------------------------------------------------
 # Bot
 # ------------------------------------------------------------------
 
@@ -82,7 +66,9 @@ class VCBot(commands.Bot):
 
     def __init__(self) -> None:
         super().__init__(
-            command_prefix=_mention_prefix,
+            # No text commands in v2 — slash commands only. The prefix is
+            # kept only because commands.Bot requires one.
+            command_prefix="!",
             intents=intents,
             help_command=None,
             strip_after_prefix=True,
@@ -95,13 +81,11 @@ class VCBot(commands.Bot):
         self._activity_index = 0
 
     # ------------------------------------------------------------------
-    # Cog loading
+    # Cog loading + slash sync
     # ------------------------------------------------------------------
 
     async def setup_hook(self) -> None:
-        """Load production cogs."""
-
-        
+        """Load production cogs and sync slash commands."""
 
         from bot.cogs import (
             CreateCommandsCog,
@@ -118,6 +102,23 @@ class VCBot(commands.Bot):
         await self.add_cog(HelpCog(self))
 
         logger.info("Production cogs loaded successfully.")
+
+        # Sync slash commands: to one guild instantly when GUILD_ID is
+        # set, otherwise globally (can take up to an hour to propagate).
+        if config.GUILD_ID:
+            try:
+                guild_id = int(config.GUILD_ID)
+            except ValueError:
+                logger.error("GUILD_ID is not a valid integer: %r", config.GUILD_ID)
+                guild_id = 0
+            if guild_id:
+                guild = discord.Object(id=guild_id)
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+                logger.info("Slash commands synced to guild %s.", guild_id)
+                return
+        await self.tree.sync()
+        logger.info("Slash commands synced globally.")
 
     # ------------------------------------------------------------------
     # Discord ready event
@@ -349,11 +350,71 @@ class VCBot(commands.Bot):
 
 
 # ------------------------------------------------------------------
+# Config check
+# ------------------------------------------------------------------
+
+def check_config() -> int:
+    """Validate configuration without connecting to Discord.
+
+    Prints a summary and returns 0 when the bot can start, 1 otherwise.
+    Never prints secret values.
+    """
+    ok = True
+    print("Heaven VC Control — configuration check")
+    print("----------------------------------------")
+    if config.DISCORD_TOKEN:
+        print("DISCORD_TOKEN: set")
+    else:
+        print("DISCORD_TOKEN: MISSING — set it in .env or the environment")
+        ok = False
+    if config.supabase_configured:
+        print("Supabase: configured (settings stored in Supabase)")
+    else:
+        print(
+            "Supabase: not configured — settings will use local SQLite "
+            f"({get_db_path()})"
+        )
+    if config.PERMANENT_VOICE_CHANNEL_ID:
+        print("PERMANENT_VOICE_CHANNEL_ID: set")
+    else:
+        print("PERMANENT_VOICE_CHANNEL_ID: not set (permanent VC disabled)")
+    if config.GUILD_ID:
+        print(f"GUILD_ID: {config.GUILD_ID} (slash commands sync to this guild)")
+    else:
+        print("GUILD_ID: not set (slash commands sync globally)")
+    print(f"DATA_DIR: {config.DATA_DIR}")
+    print("----------------------------------------")
+    print("OK" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+# ------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------
 
-async def main() -> None:
-    """Start the Discord bot."""
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(
+        prog="heaven-vc-control",
+        description=(
+            "Heaven VC Control — free open-source Discord voice channel "
+            "control bot (slash commands, temp VCs, control panel)."
+        ),
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate configuration and exit without connecting to Discord.",
+    )
+    return parser.parse_args(argv)
+
+
+async def main(argv: list[str] | None = None) -> int:
+    """Start the Discord bot. Returns a process exit code."""
+    args = parse_args(argv)
+
+    if args.check_config:
+        return check_config()
 
     if not config.DISCORD_TOKEN:
 
@@ -362,7 +423,7 @@ async def main() -> None:
             "Add it to your environment variables."
         )
 
-        return
+        return 1
 
     bot = VCBot()
 
@@ -371,10 +432,12 @@ async def main() -> None:
             config.DISCORD_TOKEN
         )
 
+    return 0
+
 
 # ------------------------------------------------------------------
 # Entry point
 # ------------------------------------------------------------------
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

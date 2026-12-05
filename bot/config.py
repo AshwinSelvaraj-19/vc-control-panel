@@ -20,6 +20,17 @@ class Config:
     SUPABASE_KEY: str = os.getenv("SUPABASE_KEY", "")
     PERMANENT_VOICE_CHANNEL_ID: str = os.getenv("PERMANENT_VOICE_CHANNEL_ID", "")
 
+    # Optional: sync slash commands to one guild instantly instead of
+    # globally (global sync can take up to an hour to propagate).
+    GUILD_ID: str = os.getenv("GUILD_ID", "")
+
+    # Directory for local SQLite data (settings fallback, presets, stats).
+    DATA_DIR: str = os.getenv("DATA_DIR", "data")
+
+    # Optional: voice channel whose voice-status line shows live VC stats.
+    # Defaults to the Heaven Society public status channel.
+    STATUS_CHANNEL_ID: str = os.getenv("STATUS_CHANNEL_ID", "1522597888528617625")
+
     def validate_supabase(self) -> bool:
         """Return True if both Supabase variables are present.
 
@@ -33,6 +44,11 @@ class Config:
             logger.error("SUPABASE_KEY is not set. Add it to your .env file or environment variables.")
             return False
         return True
+
+    @property
+    def supabase_configured(self) -> bool:
+        """True when both Supabase variables are present (no logging)."""
+        return bool(self.SUPABASE_URL and self.SUPABASE_KEY)
 
 
 config = Config()
