@@ -85,3 +85,52 @@ MAX_PRESET_NAME_LENGTH: int = 32
 # ------------------------------------------------------------------ #
 LEADERBOARD_SIZE: int = 10
 LEADERBOARD_WINDOW_DAYS: int = 7
+
+# ------------------------------------------------------------------ #
+# Multi-lobby support (v3)
+# ------------------------------------------------------------------ #
+# Maximum number of Join to Create lobbies per guild (in addition to the
+# legacy single lobby in guild settings).
+MAX_LOBBIES_PER_GUILD: int = 10
+
+# ------------------------------------------------------------------ #
+# Knock to join (v3)
+# ------------------------------------------------------------------ #
+# Seconds a knock request stays valid before it expires.
+KNOCK_TTL_SECONDS: int = 60
+
+# ------------------------------------------------------------------ #
+# Channel expiry countdown + extend (v3)
+# ------------------------------------------------------------------ #
+MIN_EXTEND_MINUTES: int = 1
+MAX_EXTEND_MINUTES: int = 60
+
+# ------------------------------------------------------------------ #
+# Per-channel welcome message (v3)
+# ------------------------------------------------------------------ #
+MAX_WELCOME_LENGTH: int = 200
+
+# ------------------------------------------------------------------ #
+# Optimisation (v3)
+# ------------------------------------------------------------------ #
+# Settings cache: a cached guild settings record is trusted for this
+# long before it is re-read from the backend (write-through updates
+# refresh it immediately — see bot.settings_store).
+SETTINGS_CACHE_TTL_SECONDS: int = 60
+
+# Voice-state bursts (joins/leaves/mutes) coalesce into one panel /
+# status refresh per channel per this many seconds.
+PANEL_REFRESH_DEBOUNCE_SECONDS: float = 5.0
+
+# Voice session time is accumulated in memory and flushed to SQLite at
+# most this often per guild.
+SESSION_FLUSH_INTERVAL_SECONDS: int = 60
+
+# In-memory session accumulator cap (LRU eviction past this size).
+SESSION_CACHE_MAX_ENTRIES: int = 10_000
+
+# Open sessions older than this with no activity are swept hourly.
+SESSION_STALE_SECONDS: int = 3600
+
+# Pagination: rows per page for paginated embeds (leaderboard, presets).
+PAGE_SIZE: int = 10

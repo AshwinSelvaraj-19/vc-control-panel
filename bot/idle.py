@@ -47,3 +47,21 @@ def decide_idle_action(
     if afk_channel_id is not None:
         return "move_afk"
     return "disconnect"
+
+
+def pick_next_owner(
+    candidates: list[tuple[int, float]],
+    owner_id: int,
+) -> int | None:
+    """Pick the next temp-VC owner: the longest-present member (v3).
+
+    ``candidates`` is ``[(user_id, joined_at_epoch), ...]`` for every
+    member currently in the channel. The current owner is excluded; the
+    earliest ``joined_at`` wins (ties break by lowest user id). Returns
+    None when nobody else is present.
+    """
+    others = [(uid, joined) for uid, joined in candidates if uid != owner_id]
+    if not others:
+        return None
+    others.sort(key=lambda item: (item[1], item[0]))
+    return others[0][0]

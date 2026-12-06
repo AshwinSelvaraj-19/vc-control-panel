@@ -3,6 +3,52 @@
 All notable changes to Heaven VC Control are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] — 2026-12-06
+
+### Added
+
+- **Multi-lobby support** — `/settings vc lobby-add/list/remove`: up to 10
+  extra Join to Create lobbies per server, each with its own category and
+  optional default preset. (Flat command names — discord.py nests groups
+  only one level deep, so there is no `/settings vc lobbies …` group.)
+- **Knock to join** — `/vc knock <channel>` and the panel `🚪 KNOCK`
+  button: outsiders knock on a locked/full temp VC, the owner answers
+  Allow / Deny by DM within 60 s.
+- **Owner AFK auto-transfer** — an idle temp-VC owner hands ownership to
+  the longest-present member instead of the channel dying with them.
+- **Channel expiry countdown** — the panel shows a live auto-delete
+  countdown (`in 42s`); `/vc extend <minutes>` (1–60) pushes the delay out.
+- **Per-channel welcome** — `/vc welcome [text]` sets a message DM'd to
+  joiners (`{user}` = name); view with no text, remove with `clear`.
+- **`/vc invite-link`** — 1-use invite to your VC (10 min).
+- **`/vc activity`** — who is in your VC and how long each has been there.
+- **Panel redesign** — colour-coded state (green open / amber locked /
+  red full), member list with join durations, occupancy progress bar,
+  auto-delete countdown, preset dropdown, bitrate modal, confirm dialogs
+  for kick/claim.
+- **Paginated lists** — `/vc leaderboard` and `/vc preset list` page
+  through results (10 per page, Prev/Next buttons).
+
+### Changed
+
+- **Optimised (measured, see `tests/test_perf.py`)** — settings cache
+  with 60 s TTL + write-through invalidation; voice-state bursts coalesce
+  into one panel refresh per channel per 5 s (skipped when nothing
+  changed); voice sessions accumulate in memory and flush to SQLite at
+  most once per minute (plus on shutdown); temp VC creation is exactly
+  one `create_voice_channel` call; cogs load concurrently at startup;
+  session cache capped at 10,000 entries (LRU) with an hourly stale sweep;
+  `--check-config` prints its timing.
+- Panel embed rebuilt from scratch (new fields, footer shows the version).
+
+### Notes
+
+- Sessions flush at most once per minute, so `/vc stats` and
+  `/vc leaderboard` can lag real time by up to ~60 s; panel member
+  durations stay live (in-memory sessions).
+- Multi-lobby rows and presets are stored in local SQLite (same as
+  presets in v2) — they work with or without Supabase.
+
 ## [2.0.0] — 2026-12-06
 
 ### Added

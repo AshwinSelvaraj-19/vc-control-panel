@@ -30,6 +30,11 @@ class ChannelOwnership:
     guild: int
     created_at: float = field(default_factory=time.time)
     delete_task: asyncio.Task[None] | None = None
+    # Monotonic timestamp when a scheduled auto-delete will fire (v3).
+    # None while the channel is occupied / no deletion is scheduled.
+    delete_at: float | None = None
+    # Preset applied when the channel was created, if any (v3 panel field).
+    preset_name: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serialisable view (useful for debugging / future APIs)."""
@@ -38,6 +43,8 @@ class ChannelOwnership:
             "guild": self.guild,
             "created_at": self.created_at,
             "delete_task": self.delete_task,
+            "delete_at": self.delete_at,
+            "preset_name": self.preset_name,
         }
 
 
@@ -56,9 +63,17 @@ _cooldowns: dict[int, float] = {}
 # ------------------------------------------------------------------ #
 
 
-def register_channel(channel_id: int, owner_id: int, guild_id: int) -> ChannelOwnership:
+def register_channel(
+    channel_id: int,
+    owner_id: int,
+    guild_id: int,
+    *,
+    preset_name: str | None = None,
+) -> ChannelOwnership:
     """Record a new temp channel and its owner."""
-    ownership = ChannelOwnership(owner=owner_id, guild=guild_id)
+    ownership = ChannelOwnership(
+        owner=owner_id, guild=guild_id, preset_name=preset_name
+    )
     temp_channels[channel_id] = ownership
     user_channels[owner_id] = channel_id
     return ownership
@@ -149,7 +164,57 @@ def clear_delete_task(channel_id: int) -> asyncio.Task[None] | None:
         return None
     task = ownership.delete_task
     ownership.delete_task = None
+    ownership.delete_at = None
     return task
+
+
+def set_delete_at(channel_id: int, delete_at: float | None) -> None:
+    """Record (or clear) when a scheduled auto-delete will fire (v3)."""
+    ownership = temp_channels.get(channel_id)
+    if ownership is not None:
+        ownership.delete_at = delete_at
+
+
+def get_delete_at(channel_id: int) -> float | None:
+    """Monotonic timestamp of a scheduled auto-delete, or None."""
+    ownership = temp_channels.get(channel_id)
+    return ownership.delete_at if ownership is not None else None
+
+
+# ------------------------------------------------------------------ #
+# Owner permission overwrites (v3: moved here from vc_commands_cog so
+# the voice listener can reuse them without a circular import)
+# ------------------------------------------------------------------ #
+
+
+async def grant_owner_overwrites(
+    channel: Any,
+    member: Any,
+    reason: str,
+) -> None:
+    """Give a temp-VC owner full control overwrites on their channel."""
+    overwrite = channel.overwrites_for(member)
+    overwrite.view_channel = True
+    overwrite.connect = True
+    overwrite.manage_channels = True
+    overwrite.move_members = True
+    overwrite.mute_members = True
+    overwrite.deafen_members = True
+    await channel.set_permissions(member, overwrite=overwrite, reason=reason)
+
+
+async def clear_owner_overwrites(
+    channel: Any,
+    member: Any,
+    reason: str,
+) -> None:
+    """Clear a former owner's explicit control overwrites."""
+    overwrite = channel.overwrites_for(member)
+    overwrite.manage_channels = None
+    overwrite.move_members = None
+    overwrite.mute_members = None
+    overwrite.deafen_members = None
+    await channel.set_permissions(member, overwrite=overwrite, reason=reason)
 
 
 # ------------------------------------------------------------------ #

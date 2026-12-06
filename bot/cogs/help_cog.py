@@ -53,6 +53,18 @@ class HelpCog(commands.Cog):
         )
 
         embed.add_field(
+            name="🚪 Knock & channel extras (v3)",
+            value=(
+                "`/vc knock <channel>` — Knock on a locked/full VC; the owner answers by DM.\n"
+                "`/vc extend <minutes>` — Extend your temp VC's auto-delete delay (1–60).\n"
+                "`/vc welcome [text]` — Set a welcome message for joiners ({user} = name).\n"
+                "`/vc invite-link` — 1-use invite to your VC (10 min).\n"
+                "`/vc activity` — Who is in your VC and for how long."
+            ),
+            inline=False,
+        )
+
+        embed.add_field(
             name="💾 Presets",
             value=(
                 "`/vc preset save <name> <pattern>` — Save the current setup.\n"
@@ -84,6 +96,7 @@ class HelpCog(commands.Cog):
                 "`/settings vc logchannel <channel>` — VC log channel.\n"
                 "`/settings vc maxchannels <number>` — Max temp VCs per user.\n"
                 "`/settings vc cooldown <seconds>` — Creation cooldown.\n"
+                "`/settings vc lobby-add / lobby-list / lobby-remove` — Extra Join to Create lobbies (v3).\n"
                 "`/settings vc show` — View current settings.\n"
                 "`/settings reset` — Clear all settings."
             ),

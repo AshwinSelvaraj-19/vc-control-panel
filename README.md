@@ -1,6 +1,6 @@
 # 🎙️ Heaven VC Control
 
-> **Free open-source Discord voice channel control bot — temporary VCs, an interactive control panel, voice stats, presets, idle handling, and live VC status. Self-hosted, no data collection, no paywall.**
+> **Free open-source Discord voice channel control bot — temporary VCs, multi-lobby support, knock-to-join, a live control panel, voice stats, presets, idle handling, and live VC status. Self-hosted, no data collection, no paywall.**
 
 [![GitHub stars](https://img.shields.io/github/stars/AshwinSelvaraj-19/vc-control-panel?style=social)](https://github.com/AshwinSelvaraj-19/vc-control-panel/stargazers)
 [![GitHub forks](https://img.shields.io/github/forks/AshwinSelvaraj-19/vc-control-panel?style=social)](https://github.com/AshwinSelvaraj-19/vc-control-panel/network/members)
@@ -23,12 +23,16 @@
 - [Control panel](#control-panel)
 - [Temporary VCs — how they work](#temporary-vcs--how-they-work)
 - [Owner controls](#owner-controls)
+- [Multi-lobby support](#multi-lobby-support)
+- [Knock to join](#knock-to-join)
+- [Channel expiry countdown & welcome](#channel-expiry-countdown--welcome)
 - [VC presets](#vc-presets)
 - [Voice stats & leaderboard](#voice-stats--leaderboard)
 - [Idle handling](#idle-handling)
 - [Anti-spam](#anti-spam)
 - [VC logging](#vc-logging)
 - [Live status](#live-status)
+- [Performance & optimisation](#performance--optimisation)
 - [Per-guild settings](#per-guild-settings)
 - [Configuration](#configuration)
 - [Deploy](#deploy)
@@ -44,12 +48,15 @@
 | Feature | What it does |
 | ------- | ------------ |
 | **Temporary VCs** | Join the lobby → your own private VC is created and you're moved in; deleted automatically when empty |
-| **Slash commands** | 37 real slash commands — no prefix to remember, no mention needed |
-| **Control panel** | Interactive button panel (Lock, Hide, Rename, Limit, Kick, Allow, Transfer, Claim…) |
-| **Owner controls** | Lock, unlock, hide, rename, limit, bitrate, kick, allow, deny, transfer, claim |
-| **VC presets** | Save a channel setup (name pattern, limit, bitrate) and re-apply it in one command |
-| **Voice stats** | Per-user voice time, sessions, favourite channel + weekly leaderboard |
-| **Idle handling** | Muted+deafened members alone in a VC are moved to AFK (or disconnected) after a timeout |
+| **Slash commands** | 45 real slash commands — no prefix to remember, no mention needed |
+| **Control panel** | Colour-coded live panel (green open / amber locked / red full) with member durations, occupancy bar, auto-delete countdown, preset dropdown, knock button, confirm dialogs |
+| **Owner controls** | Lock, unlock, hide, rename, limit, bitrate, kick, allow, deny, transfer, claim, extend, welcome, invite-link, activity |
+| **Multi-lobby** | Up to 10 extra Join to Create lobbies, each with its own category and default preset |
+| **Knock to join** | Outsiders knock on a locked/full VC; the owner answers Allow / Deny by DM (60 s) |
+| **VC presets** | Save a channel setup (name pattern, limit, bitrate) and re-apply it in one command or from a dropdown |
+| **Voice stats** | Per-user voice time, sessions, favourite channel + paginated weekly leaderboard |
+| **Idle handling** | Muted+deafened members alone in a VC are moved to AFK (or disconnected) after a timeout; idle owners auto-transfer to the longest-present member |
+| **Optimised** | Settings cached (60 s TTL), debounced + diffed panel refreshes, batched session writes, one-call channel creation — measured in tests (see below) |
 | **Anti-spam** | Per-user creation cooldown + max temp VCs per user |
 | **VC logging** | Joins, leaves, moves, creates, deletes, transfers, kicks — as embeds in a log channel |
 | **Live status** | Public VC status line shows live VC count, members in voice, and the 3 busiest channels |
@@ -82,11 +89,17 @@ flowchart TB
     C --> T
     P --> T
     T --> O[ownership.py\ntemp VC registry]
-    T --> S[settings_store.py]
+    T --> S[settings_store.py\n60 s TTL cache]
     S -->|Supabase set| SB[(Supabase\nguild_settings)]
     S -->|Supabase absent| DB[(SQLite\ndata/vc_control.db)]
-    L --> ST[vc_data.py\nsessions + presets]
+    L --> ST[vc_data.py\nsessions + presets\n+ lobbies + channel meta]
     C --> ST
+    L --> ACC[session_accumulator.py\nbatched session writes]
+    ACC --> ST
+    L --> DEB[debounce.py\n5 s panel refresh]
+    DEB --> P
+    U -->|knock| K[knock.py\n60 s Allow/Deny]
+    K --> O
     L --> LOG[vc_logging.py\nlog channel embeds]
     L --> VS[voice_status.py\nlive status line]
     T --> LOG
@@ -196,7 +209,7 @@ Owner commands work on the VC you are currently in.
 | Command | What it does |
 | ------- | ------------ |
 | `/vc preset save <name> <pattern>` | Save the current VC setup as a preset |
-| `/vc preset list` | List this server's presets |
+| `/vc preset list` | List this server's presets (paginated, 10 per page) |
 | `/vc preset apply <name>` | Apply a preset to your VC |
 | `/vc preset remove <name>` | Delete a preset (admin only) |
 
@@ -205,7 +218,17 @@ Owner commands work on the VC you are currently in.
 | Command | What it does |
 | ------- | ------------ |
 | `/vc stats [member]` | Voice time, sessions, favourite channel |
-| `/vc leaderboard` | Top 10 by voice time this week |
+| `/vc leaderboard` | Top members by voice time this week (paginated, 10 per page) |
+
+### Knock & channel extras (v3)
+
+| Command | What it does |
+| ------- | ------------ |
+| `/vc knock <channel>` | Knock on a locked/full VC — the owner answers by DM |
+| `/vc extend <minutes>` | Extend your temp VC's auto-delete delay (1–60 min) |
+| `/vc welcome [text]` | Set (or view) a welcome message for joiners (`{user}` = name) |
+| `/vc invite-link` | 1-use invite to your VC (expires in 10 min) |
+| `/vc activity` | Who is in your VC and how long each has been there |
 
 ### Admin settings
 
@@ -220,6 +243,9 @@ Owner commands work on the VC you are currently in.
 | `/settings vc logchannel <channel>` | Text channel for VC log embeds |
 | `/settings vc maxchannels <n>` | Max temp VCs per user (1–5) |
 | `/settings vc cooldown <seconds>` | Cooldown between creations per user |
+| `/settings vc lobby-add <channel> <category> [preset]` | Add an extra Join to Create lobby (v3) |
+| `/settings vc lobby-list` | List all configured lobbies (v3) |
+| `/settings vc lobby-remove <channel>` | Remove an extra lobby (v3) |
 | `/settings vc show` | View the current settings |
 | `/settings reset` | Clear all settings for the server |
 
@@ -232,15 +258,33 @@ Owner commands work on the VC you are currently in.
 ## Control panel
 
 Run `/vc panel` (or `/vcpanel`) while connected to a voice channel. The
-**𝐇𝐄𝐀𝐕𝐄𝐍 ・𝐕𝐎𝐈𝐂𝐄 𝐂𝐎𝐍𝐒𝐎𝐋𝐄** embed shows the channel, member count,
-owner, and lock/hide state, with buttons for:
+panel embed is colour-coded and live:
+
+- 🟢 **Green** — open · 🟠 **Amber** — locked · 🔴 **Red** — full.
+- **Members** — who is inside, with how long each has been there, and an
+  occupancy progress bar (`██████░░░░ 6/10`).
+- **Settings** — limit, bitrate, preset, and the auto-delete countdown
+  (`in 42s` while a deletion is scheduled).
+- **Welcome message** — shown when the owner set one.
+
+The embed **rebuilds itself on voice-state changes** (debounced to one
+refresh per channel per 5 s, and skipped entirely when nothing visible
+changed), so the panel stays accurate without spamming the API.
+
+Buttons:
 
 - **Access:** `LOCK` `UNLOCK` `HIDE` `SHOW`
 - **Members:** `ALLOW` `REJECT` `KICK` `MOVE` `PULL` `MUTE` `KICK ALL` `MUTE ALL`
-- **Channel:** `RENAME` (modal) `LIMIT` (modal) `TRANSFER` `CLAIM`
+- **Channel:** `RENAME` (modal) `LIMIT` (modal) `BITRATE` (modal) `PRESET`
+  (dropdown) `TRANSFER` `CLAIM`
+- **Knock:** `🚪 KNOCK` — anyone can press it to knock (see below).
 
-Only the temp VC owner, a server admin, or a member with the matching
-moderation permission can use the panel. It times out after 15 minutes.
+Rename, limit, and bitrate open modals instead of free-text commands;
+presets are picked from a dropdown; kick and claim ask for confirmation
+first. Every panel action also exists as a slash command. Only the temp
+VC owner, a server admin, or a member with the matching moderation
+permission can use the panel (knock excepted — that is the point).
+It times out after 15 minutes.
 
 A standalone panel-only build lives in `panel-only/` — the same designed
 panel as a minimal bot with `/vcpanel` and extra Moderation / Voice pages
@@ -248,14 +292,16 @@ panel as a minimal bot with `/vcpanel` and extra Moderation / Voice pages
 
 ## Temporary VCs — how they work
 
-1. An admin sets a **category** and a **lobby** (`/settings vc category`, `/settings vc lobby`).
-2. A user joins the lobby. The bot creates a private VC under the category
-   (named `🎤 <display name>` by default), gives the user owner overwrites,
-   and moves them in. `/create vc <name>` does the same with a custom name.
+1. An admin sets a **category** and a **lobby** (`/settings vc category`, `/settings vc lobby`) — or several lobbies, each with its own category and preset (see [Multi-lobby](#multi-lobby-support)).
+2. A user joins a lobby. The bot creates a private VC under that lobby's
+   category (named `🎙 <display name>` by default, or the lobby preset's
+   pattern), gives the user owner overwrites, and moves them in.
+   `/create vc <name>` does the same with a custom name.
 3. The owner controls the VC with `/vc …` commands or the panel.
 4. When the VC is empty for the configured autodelete delay (default 60 s),
-   it is deleted automatically. Joining the lobby again reuses the owner's
-   existing VC if it still exists.
+   it is deleted automatically — the panel shows a live countdown while a
+   deletion is scheduled, and the owner can extend it with `/vc extend`.
+   Joining the lobby again reuses the owner's existing VC if it still exists.
 5. On startup, the bot deletes empty leftover temp VCs from a previous
    session (orphan cleanup).
 
@@ -278,6 +324,68 @@ moderation permission) can:
   cleared.
 - **Claim** — if the owner leaves the VC, anyone still inside can claim
   ownership. You cannot claim a VC while its owner is still in it.
+- **Extend** — `/vc extend <minutes>` pushes the auto-delete delay out
+  (1–60 min) for when the channel next empties.
+- **Welcome** — `/vc welcome <text>` sets a message DM'd to joiners
+  (`{user}` is replaced with their name).
+- **Invite-link** — `/vc invite-link` makes a 1-use invite (10 min).
+- **Activity** — `/vc activity` shows who is in the VC and for how long.
+
+## Multi-lobby support
+
+One lobby is rarely enough — a gaming server wants a lobby per game, a
+study server one per subject. Extra lobbies each get their own category
+and an optional default preset:
+
+```
+/settings vc lobby-add #gaming-lobby "Gaming VCs" gaming
+/settings vc lobby-list
+/settings vc lobby-remove #gaming-lobby
+```
+
+Joining any lobby creates a temp VC under *that* lobby's category, with
+its preset applied (name pattern, limit, bitrate). The original
+`/settings vc lobby` + `/settings vc category` still work as the default
+lobby. Up to 10 extra lobbies per server, stored locally in SQLite (like
+presets) — they work with or without Supabase.
+
+## Knock to join
+
+A locked or full temp VC is not a dead end. Anyone can knock:
+
+```
+/vc knock #squad-vc
+```
+
+or press the `🚪 KNOCK` button on a public panel message. The owner gets
+a **DM with Allow / Deny buttons**, valid for 60 seconds. Allowing grants
+the requester access and tells them to join; denying notifies them too.
+If the owner's DMs are closed, the requester is told to ask in chat
+instead. Knocks are logged to the VC log channel. You cannot knock on a
+channel that is open — the bot just tells you to join.
+
+## Channel expiry countdown & welcome
+
+Empty temp VCs are deleted after the autodelete delay — now with a live
+countdown in the panel (`Auto-delete in 42s`) instead of a silent timer.
+The owner can push the deadline out:
+
+```
+/vc extend 15
+```
+
+That sets a per-channel override (15 minutes after empty, in this case)
+and re-schedules a pending deletion immediately. And a welcome message
+greets joiners without spamming a channel:
+
+```
+/vc welcome Hey {user}, welcome to my VC — mics on!
+/vc welcome            # view the current message
+```
+
+Run `/vc welcome` with the `clear` option on to remove it.
+
+Joiners receive it by DM (best effort — closed DMs never block a join).
 
 ## VC presets
 
@@ -301,7 +409,8 @@ message content, just who was in which channel and for how long.
 
 - `/vc stats` — your total voice time, session count, and favourite channel.
 - `/vc stats @someone` — the same for another member.
-- `/vc leaderboard` — top 10 members by voice time in the last 7 days.
+- `/vc leaderboard` — top members by voice time in the last 7 days,
+  paginated with Prev/Next buttons (10 per page).
 
 Stats are per-server and stored only on your machine.
 
@@ -319,6 +428,11 @@ or disconnected if the server has no AFK channel. The move is logged to
 the VC log channel. Set it back to `0` to turn idle handling off.
 Members in a busy channel are never moved, even if they are muted and
 deafened.
+
+**Owner auto-transfer (v3):** if the idle member is a temp VC *owner*
+and other members are still in the channel, ownership moves to the
+longest-present member instead of the channel dying with its owner. The
+transfer is logged the same way.
 
 ## Anti-spam
 
@@ -357,6 +471,30 @@ The bot can also stay connected to a **permanent voice channel**
 presence rotates through live server stats (members in voice, total
 members, and more).
 
+## Performance & optimisation
+
+v3 optimises the hot paths instead of just adding features — and every
+optimisation has a regression test in `tests/test_perf.py`:
+
+| Optimisation | Before (v2) | After (v3) | Measured |
+| ------------ | ----------- | ---------- | -------- |
+| Settings reads | Backend hit on first access per guild, then cached forever (external changes never visible) | In-memory cache, 60 s TTL, write-through invalidation | 1,000 reads: **0.001 s, 0 backend calls** |
+| Voice-state bursts | Status refresh debounced 1 s; panel only refreshed on button press | Panel refresh debounced 5 s per channel, skipped when nothing visible changed | 1,000 schedules → **1 refresh, 0.003 s** |
+| Voice session writes | 1 SQLite write per join + 1 per leave | Accumulated in memory, flushed ≤ once/min (plus on shutdown) | 1,000 events: **0.007 s**, 1,000 rows in one flush |
+| Temp VC creation | Overwrites built inline, then move | Full overwrite dict computed once, exactly **1** `create_voice_channel` call | Asserted by `test_temp_create_once.py` |
+| Startup | Cogs loaded one by one | Cogs loaded concurrently (`asyncio.gather`) | Logged in ms at startup |
+| Memory bounds | Unbounded in-memory maps | Session cache capped at 10,000 entries (LRU), stale sessions swept hourly | Asserted by `test_session_accumulator.py` |
+
+Measured on the build machine (Linux VM, pytest `tests/test_perf.py` —
+run with `pytest -s` to see the numbers). Your hardware will differ, but
+the shape holds: voice events are pure in-memory work, and Discord API
+calls are the only thing that costs time.
+
+> **Note:** sessions flush at most once per minute, so `/vc stats` and
+> `/vc leaderboard` can lag real time by up to ~60 s. The panel's live
+> member durations read the in-memory sessions directly, so they are
+> always current. `--check-config` prints how long the check took.
+
 ## Per-guild settings
 
 Every setting is per-server and stored in Supabase (`guild_settings`
@@ -365,7 +503,8 @@ local SQLite file. The settings API is identical either way, so switching
 is just a matter of setting or removing the two variables. Run the
 migrations in `supabase/migrations/` on your Supabase project; the v2
 migration adds `idle_minutes`, `log_channel_id`, `max_channels_per_user`,
-and `create_cooldown_seconds`.
+and `create_cooldown_seconds`. Multi-lobby rows and presets live in the
+local SQLite file either way (same as presets in v2).
 
 ## Configuration
 
@@ -435,24 +574,30 @@ Run it under `systemd` or `tmux` so it survives logout.
 │   ├── settings_store.py       # Guild settings (Supabase primary, SQLite fallback)
 │   ├── sqlite_settings.py      # SQLite settings backend
 │   ├── supabase_client.py      # Singleton Supabase client
-│   ├── vc_data.py              # SQLite store: presets + voice sessions
+│   ├── vc_data.py              # SQLite store: presets + voice sessions + lobbies + channel meta
 │   ├── vc_names.py             # Channel-name sanitising
 │   ├── cooldowns.py            # Temp VC creation anti-spam guard
 │   ├── presets.py              # Preset validation + name patterns
 │   ├── stats.py                # Voice stats aggregation (pure)
-│   ├── idle.py                 # Idle decision logic (pure)
+│   ├── idle.py                 # Idle decision logic + next-owner pick (pure)
 │   ├── vc_logging.py           # VC log channel embed builders
+│   ├── debounce.py             # Keyed async debouncer (pure, v3)
+│   ├── session_accumulator.py  # Batched voice sessions, LRU-capped (v3)
+│   ├── knock.py                # Knock-to-join requests (v3)
+│   ├── expiry.py               # Countdown / progress bar / state (pure, v3)
+│   ├── lobbies.py              # Multi-lobby resolution + welcome render (pure, v3)
+│   ├── pagination.py           # Paginated embeds, Prev/Next view (v3)
 │   ├── cogs/
-│   │   ├── vc_commands_cog.py  # /vc group: lock, rename, kick, transfer, claim, presets, stats
-│   │   ├── settings_cog.py     # /settings vc group
+│   │   ├── vc_commands_cog.py  # /vc group: lock, rename, kick, transfer, claim, presets, stats, knock…
+│   │   ├── settings_cog.py     # /settings vc group (+ multi-lobby commands)
 │   │   ├── create_commands_cog.py  # /create vc
-│   │   ├── voice_listener_cog.py   # Lobby lifecycle, stats, idle sweep, VC logging
+│   │   ├── voice_listener_cog.py   # Lobby lifecycle, batched stats, idle sweep, live panels
 │   │   └── help_cog.py         # /help
 │   └── utils/
-│       ├── ownership.py        # Temp VC ownership registry (+ transfer/claim)
+│       ├── ownership.py        # Temp VC ownership registry (+ transfer/claim, delete countdown)
 │       ├── permissions.py      # Owner / admin / mod permission model
-│       ├── temp_channels.py    # Temp VC create / move / delete lifecycle
-│       ├── vc_control_panel.py # Interactive control panel (buttons + modals)
+│       ├── temp_channels.py    # Temp VC create (one call) / move / delete lifecycle
+│       ├── vc_control_panel.py # Interactive control panel (buttons + modals + live refresh)
 │       ├── voice_status.py     # Live status line (VC count, busiest channels)
 │       ├── permanent_voice.py  # Permanent VC connection + reconnect
 │       ├── channel_utils.py    # Channel/category resolution
