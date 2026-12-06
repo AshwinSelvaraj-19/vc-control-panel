@@ -49,7 +49,7 @@ async def test_all_cogs_register_expected_commands():
     try:
         leaves = list(_leaf_commands(bot.tree.get_commands()))
         names = {_qualified_name(c) for c in leaves}
-        assert len(leaves) == 37, sorted(names)
+        assert len(leaves) == 45, sorted(names)
 
         expected = {
             # /vc group
@@ -58,6 +58,9 @@ async def test_all_cogs_register_expected_commands():
             "vc name", "vc limit", "vc bitrate", "vc kick", "vc allow",
             "vc deny", "vc transfer", "vc claim", "vc stats",
             "vc leaderboard",
+            # /vc group — v3
+            "vc knock", "vc extend", "vc welcome", "vc invite-link",
+            "vc activity",
             # /vc preset subgroup
             "vc preset save", "vc preset list", "vc preset apply",
             "vc preset remove",
@@ -67,6 +70,9 @@ async def test_all_cogs_register_expected_commands():
             "settings vc autodelete", "settings vc idle",
             "settings vc logchannel", "settings vc maxchannels",
             "settings vc cooldown", "settings vc show",
+            # /settings vc — v3 multi-lobby (flat: groups nest 1 level only)
+            "settings vc lobby-add", "settings vc lobby-list",
+            "settings vc lobby-remove",
             "settings reset",
             # top-level
             "create vc", "help", "vcpanel",
