@@ -12,20 +12,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 @pytest.fixture(autouse=True)
-def _reset_global_state():
+def _reset_global_state(monkeypatch, tmp_path):
     """Reset in-memory registries between tests so cases stay isolated."""
+    from bot.config import config
+    from bot.knock import knock_store
     from bot.settings_store import reset_store_state
-    from bot.utils import ownership
+    from bot.utils import ownership, vc_control_panel
 
+    # Point local SQLite data at a temp dir so tests never touch ./data.
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
     reset_store_state()
     ownership.temp_channels.clear()
     ownership.user_channels.clear()
     ownership._cooldowns.clear()
+    vc_control_panel.reset_panel_registry()
+    knock_store._requests.clear()
     yield
     reset_store_state()
     ownership.temp_channels.clear()
     ownership.user_channels.clear()
     ownership._cooldowns.clear()
+    vc_control_panel.reset_panel_registry()
+    knock_store._requests.clear()
 
 
 @pytest.fixture()

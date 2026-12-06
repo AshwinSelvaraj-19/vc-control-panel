@@ -72,7 +72,10 @@ def _fake_interaction(user, channel, guild):
     interaction.response = MagicMock()
     interaction.response.send_message = AsyncMock()
     interaction.response.send_modal = AsyncMock()
+    interaction.response.edit_message = AsyncMock()
     interaction.response.is_done = MagicMock(return_value=False)
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock()
     interaction.message = MagicMock()
     interaction.message.edit = AsyncMock()
     user.voice.channel = channel
@@ -86,6 +89,10 @@ def test_panel_has_transfer_and_claim_buttons():
     assert labels["CLAIM"] == 3
     assert labels["LOCK"] == 0
     assert labels["RENAME"] == 2
+    # v3 buttons.
+    assert labels["PRESET"] == 3
+    assert labels["BITRATE"] == 3
+    assert labels["🚪 KNOCK"] == 4
 
 
 def test_embed_lists_transfer_and_claim():
@@ -95,9 +102,65 @@ def test_embed_lists_transfer_and_claim():
     register_channel(100, 1, 777)
     embed = create_control_embed(channel)
     fields = {f.name: f.value for f in embed.fields}
-    assert "TRANSFER" in fields["CHANNEL OPERATIONS"]
-    assert "CLAIM" in fields["CHANNEL OPERATIONS"]
-    assert "<@1>" in fields["CHANNEL"]
+    assert "TRANSFER" in fields["🎛️ Controls"]
+    assert "CLAIM" in fields["🎛️ Controls"]
+    assert "KNOCK" in fields["🎛️ Controls"]
+    assert "<@1>" in fields["👑 Owner"]
+    assert "v3.0.0" in (embed.footer.text or "")
+
+
+def test_embed_colour_coded_state():
+    guild = _fake_guild()
+    owner = _fake_member(1, guild)
+    # Open channel: green.
+    channel = _fake_channel(100, guild, [owner])
+    register_channel(100, 1, 777)
+    assert create_control_embed(channel).colour == discord.Colour.green()
+    # Locked channel (default-role connect denied): amber.
+    channel.overwrites_for = MagicMock(
+        return_value=discord.PermissionOverwrite(connect=False)
+    )
+    assert create_control_embed(channel).colour == discord.Colour.orange()
+    # Full channel (limit reached): red.
+    channel.overwrites_for = MagicMock(
+        return_value=discord.PermissionOverwrite()
+    )
+    channel.user_limit = 1
+    assert create_control_embed(channel).colour == discord.Colour.red()
+
+
+def test_embed_progress_bar_and_member_durations():
+    guild = _fake_guild()
+    owner = _fake_member(1, guild)
+    member2 = _fake_member(2, guild)
+    channel = _fake_channel(100, guild, [owner, member2])
+    channel.user_limit = 4
+    register_channel(100, 1, 777)
+    embed = create_control_embed(
+        channel,
+        now=1000.0,
+        session_starts={1: 1000.0 - 750, 2: 1000.0 - 45},
+    )
+    fields = {f.name: f.value for f in embed.fields}
+    assert "██" in embed.description  # progress bar
+    assert "2/4" in embed.description
+    assert "12m 30s" in fields["👥 Members (2/4)"]
+    assert "45s" in fields["👥 Members (2/4)"]
+
+
+def test_embed_shows_countdown_when_deletion_scheduled():
+    guild = _fake_guild()
+    owner = _fake_member(1, guild)
+    channel = _fake_channel(100, guild, [owner])
+    register_channel(100, 1, 777)
+    # Deterministic clocks: deadline 1000, now 958 → 42s left.
+    embed = create_control_embed(
+        channel,
+        delete_at_mono=1000.0,
+        mono_now=958.0,
+    )
+    fields = {f.name: f.value for f in embed.fields}
+    assert "in 42s" in fields["⏳ Auto-delete"]
 
 
 @pytest.mark.asyncio
@@ -114,10 +177,41 @@ async def test_claim_button_success():
 
     from bot.utils.ownership import get_ownership
 
-    assert get_ownership(100).owner == 2
+    # v3: claim now asks for confirmation first — owner unchanged yet.
+    assert get_ownership(100).owner == 1
     interaction.response.send_message.assert_awaited_once()
-    message = interaction.response.send_message.await_args.args[0]
+    confirm_view = interaction.response.send_message.await_args.kwargs["view"]
+
+    # Drive the confirm button (second, button-click interaction).
+    confirm_interaction = _fake_interaction(claimer, channel, guild)
+    confirm_interaction.followup = MagicMock()
+    confirm_interaction.followup.send = AsyncMock()
+    await confirm_view.confirm_button.callback(confirm_interaction)
+
+    assert get_ownership(100).owner == 2
+    message = confirm_interaction.followup.send.await_args.args[0]
     assert "now the owner" in message
+
+
+@pytest.mark.asyncio
+async def test_claim_button_cancel_keeps_owner():
+    guild = _fake_guild()
+    guild.me = _fake_member(0, guild, admin=True)
+    claimer = _fake_member(2, guild)
+    channel = _fake_channel(100, guild, [claimer])
+    register_channel(100, 1, 777)  # owner 1 has left
+    interaction = _fake_interaction(claimer, channel, guild)
+    view = VCControlPanelView(bot=MagicMock())
+
+    await view.claim.callback(interaction)
+    confirm_view = interaction.response.send_message.await_args.kwargs["view"]
+
+    cancel_interaction = _fake_interaction(claimer, channel, guild)
+    await confirm_view.cancel_button.callback(cancel_interaction)
+
+    from bot.utils.ownership import get_ownership
+
+    assert get_ownership(100).owner == 1
 
 
 @pytest.mark.asyncio
