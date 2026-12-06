@@ -21,6 +21,11 @@ _EVENT_STYLE: dict[str, tuple[str, discord.Colour]] = {
     "VC_KICK": ("🚪 Kicked from VC", discord.Colour.orange()),
     "VC_CLAIM": ("🙋 VC claimed", discord.Colour.purple()),
     "VC_IDLE_MOVE": ("💤 Idle member moved", discord.Colour.blue()),
+    "VC_KNOCK": ("🚪 Knock request", discord.Colour.blue()),
+    "VC_KNOCK_ALLOWED": ("✅ Knock allowed", discord.Colour.green()),
+    "VC_KNOCK_DENIED": ("🚫 Knock denied", discord.Colour.red()),
+    "VC_OWNER_AUTO_TRANSFER": ("👑 Ownership auto-transferred", discord.Colour.gold()),
+    "VC_EXTEND": ("⏳ Auto-delete extended", discord.Colour.blue()),
 }
 
 VC_LOG_EVENTS = tuple(_EVENT_STYLE)
